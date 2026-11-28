@@ -1,0 +1,18 @@
+{
+  "name": "mochi-pet",
+  "version": "0.6.0",
+  "description": "Mochi - hamster desktop 3D yang ikut mengetik (Tauri + Rust + Three.js + Blender)",
+  "private": true,
+  "scripts": {
+    "vendor": "node tools/vendor.mjs",
+    "dev": "npm run vendor && tauri dev",
+    "build": "npm run vendor && node tools/tauri-build.mjs",
+    "release": "node tools/release.mjs",
+    "icon": "node tools/make-icon.mjs && tauri icon tools/icon-src.png",
+    "model": "node tools/build-model.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0",
+    "three": "^0.181.0"
+  }
+}

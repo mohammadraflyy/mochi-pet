@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>Mochi - teks</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 18px 20px; font: 14px "Segoe UI", system-ui, sans-serif; background: #fff8ec; color: #3b2a20; }
+  @media (prefers-color-scheme: dark) { body { background: #2a2420; color: #f4ead8; } input { background: #3a322c; color: inherit; } }
+  label { display: block; margin: 0 0 12px; font-weight: 600; }
+  input { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; border: 2px solid #c9b79c; border-radius: 10px; font: inherit; }
+  small { font-weight: 400; opacity: .7; }
+  .row { display: flex; gap: 8px; justify-content: flex-end; }
+  button { padding: 8px 16px; border: 0; border-radius: 10px; font: inherit; font-weight: 600; cursor: pointer; background: #e2566b; color: #fff; }
+  button.ghost { background: transparent; color: inherit; border: 2px solid #c9b79c; }
+</style>
+</head>
+<body>
+<label>Tulisan di kaos <small>(pakaian "Kaos bersablon", maks. 14)</small><input id="shirt" maxlength="14"></label>
+<label>Tulisan di name tape helm &amp; vest <small>(kosong = polos, maks. 12)</small><input id="patch" maxlength="12"></label>
+<div class="row"><button class="ghost" id="cancel">Batal</button><button id="ok">Simpan</button></div>
+<script>
+  const T = window.__TAURI__;
+  const $ = (id) => document.getElementById(id);
+  T.core.invoke('get_settings').then((s) => { $('shirt').value = s.shirtText || ''; $('patch').value = s.patchText || ''; $('shirt').focus(); });
+  const close = () => T.window.getCurrentWindow().close();
+  $('ok').onclick = async () => { await T.core.invoke('set_texts', { shirt: $('shirt').value, patch: $('patch').value }); close(); };
+  $('cancel').onclick = close;
+  addEventListener('keydown', (e) => { if (e.key === 'Enter') $('ok').click(); if (e.key === 'Escape') close(); });
+</script>
+</body>
+</html>

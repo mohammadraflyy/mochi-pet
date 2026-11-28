@@ -1,0 +1,9 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+ui/vendor/
+shots/
+grid1.png
+*.blend1
+# kunci updater JANGAN pernah masuk repo
+*.key
