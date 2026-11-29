@@ -60,7 +60,52 @@ const WEARABLES: Options = &[
     ("glasses", "Kacamata"), ("headphones", "Headphone"), ("helmet", "Helm taktis (lengkap)"),
 ];
 /// Pakaian badan (id dipakai ui/main.js: OUTFITS).
-const OUTFITS: Options = &[("none", "Tanpa"), ("carrier", "Plate carrier")];
+const OUTFITS: Options = &[
+    ("none", "Tanpa"),
+    ("tee", "Kaos bersablon"),
+    ("hoodie", "Hoodie"),
+    ("jacket", "Jaket bomber"),
+    ("scarf", "Syal"),
+    ("combat", "Seragam kamuflase"),
+    ("carrier", "Plate carrier"),
+    ("fullkit", "Seragam + plate carrier + sabuk"),
+    ("chestrig", "Seragam + chest rig + sabuk"),
+    ("softshell", "Jaket softshell taktis"),
+];
+/// Goggles (id dipakai ui/main.js: EYEWEAR).
+const EYEWEAR: Options = &[
+    ("none", "Tanpa goggles"),
+    ("goggles", "Goggles lensa gelap"),
+    ("gogglesAmber", "Goggles lensa kuning"),
+    ("gogglesClear", "Goggles lensa bening"),
+];
+/// Sarung tangan (id dipakai ui/main.js: GLOVES).
+const GLOVES: Options = &[
+    ("none", "Tanpa sarung tangan"),
+    ("tactical", "Taktis (warna kamuflase)"),
+    ("black", "Taktis hitam"),
+    ("fingerless", "Tanpa jari"),
+];
+/// Sepatu (id dipakai ui/main.js: BOOTS).
+const BOOTS: Options = &[
+    ("none", "Bawaan"),
+    ("combat", "Bot taktis (warna kamuflase)"),
+    ("black", "Bot taktis hitam"),
+];
+/// Varian helm taktis (id dipakai ui/main.js: HELMS).
+const HELMS: Options = &[
+    ("fast", "High-cut balistik"),
+    ("bump", "Bump karbon berventilasi"),
+    ("mich", "Full-cut bersarung kain"),
+    ("pasgt", "Klasik berjaring"),
+];
+/// Masker wajah, slot terpisah dari aksesori kepala (id dipakai ui/main.js: MASKS).
+const MASKS: Options = &[
+    ("none", "Tanpa masker"),
+    ("half", "Half mask (respirator)"),
+    ("balaclava", "Balaclava (masker penuh)"),
+    ("gaiter", "Buff kamuflase"),
+];
 /// Gaya rambut manusia (objek HairX_<id>_* di model; "default" = bawaan gender).
 const HAIRS: Options = &[
     ("default", "Bawaan"),
@@ -125,8 +170,15 @@ struct Settings {
     tray: String,
     accessory: String,
     outfit: String,
+    mask: String,
+    helm: String,
+    eyewear: String,
+    gloves: String,
+    boots: String,
     nvg: String,
     nvg_down: bool,
+    /// Pod NVG dilipat ke samping saat dinaikkan.
+    nvg_fold: bool,
     gender: String,
     /// Mode BRB / AFK: tidur + papan BRB.
     brb: bool,
@@ -171,8 +223,14 @@ impl Default for Settings {
             tray: TRAYS[0].0.into(),
             accessory: WEARABLES[0].0.into(),
             outfit: OUTFITS[0].0.into(),
+            mask: MASKS[0].0.into(),
+            helm: HELMS[0].0.into(),
+            eyewear: EYEWEAR[0].0.into(),
+            gloves: GLOVES[0].0.into(),
+            boots: BOOTS[0].0.into(),
             nvg: NVGS[0].0.into(),
             nvg_down: false,
+            nvg_fold: true,
             gender: GENDERS[0].0.into(),
             brb: false,
             break_remind: true,
@@ -251,6 +309,11 @@ fn load_settings(app: &AppHandle) -> Settings {
     valid(TRAYS, &mut s.tray);
     valid(WEARABLES, &mut s.accessory);
     valid(OUTFITS, &mut s.outfit);
+    valid(MASKS, &mut s.mask);
+    valid(HELMS, &mut s.helm);
+    valid(EYEWEAR, &mut s.eyewear);
+    valid(GLOVES, &mut s.gloves);
+    valid(BOOTS, &mut s.boots);
     valid(NVGS, &mut s.nvg);
     valid(GENDERS, &mut s.gender);
     valid(HAIRS, &mut s.hair);
@@ -429,12 +492,17 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     for (id, label) in NVGS {
         nvg = nvg.item(&CheckMenuItemBuilder::with_id(format!("nvg:{id}"), *label).checked(s.nvg == *id).build(app)?);
     }
-    let nvg = nvg.separator().item(&check("nvgdown", "Turunkan NVG", s.nvg_down)?).build()?;
+    let nvg = nvg.separator().item(&check("nvgdown", "Turunkan NVG", s.nvg_down)?).item(&check("nvgfold", "Lipat pod saat naik", s.nvg_fold)?).build()?;
     let wear = SubmenuBuilder::new(app, "Pakaian")
         .item(&pick("Kepala", "acc", WEARABLES, &s.accessory)?)
+        .item(&pick("Jenis helm taktis", "helm", HELMS, &s.helm)?)
+        .item(&pick("Goggles", "eyewear", EYEWEAR, &s.eyewear)?)
+        .item(&pick("Sarung tangan", "gloves", GLOVES, &s.gloves)?)
+        .item(&pick("Sepatu", "boots", BOOTS, &s.boots)?)
+        .item(&pick("Masker", "mask", MASKS, &s.mask)?)
         .item(&pick("Badan", "outfit", OUTFITS, &s.outfit)?)
         .item(&nvg)
-        .item(&pick("Kamuflase (helm dan vest)", "camo", CAMOS, &s.camo)?)
+        .item(&pick("Kamuflase (helm, masker, seragam)", "camo", CAMOS, &s.camo)?)
         .separator()
         .item(&MenuItemBuilder::with_id("texts", "Ubah teks kaos dan patch…").build(app)?)
         .build()?;
@@ -702,6 +770,7 @@ fn on_menu(app: &AppHandle, id: &str) {
         "lock" => update(app, |s| s.locked = !s.locked),
         "green" => update(app, |s| s.green_screen = !s.green_screen),
         "nvgdown" => update(app, |s| s.nvg_down = !s.nvg_down),
+        "nvgfold" => update(app, |s| s.nvg_fold = !s.nvg_fold),
         "brb" => update(app, |s| s.brb = !s.brb),
         "buddy" => update(app, |s| s.buddy = !s.buddy),
         "break" => update(app, |s| s.break_remind = !s.break_remind),
@@ -807,6 +876,21 @@ fn on_menu(app: &AppHandle, id: &str) {
             } else if let Some(v) = id.strip_prefix("nvg:") {
                 let v = v.to_string();
                 update(app, move |s| s.nvg = v);
+            } else if let Some(v) = id.strip_prefix("eyewear:") {
+                let v = v.to_string();
+                update(app, move |s| s.eyewear = v);
+            } else if let Some(v) = id.strip_prefix("gloves:") {
+                let v = v.to_string();
+                update(app, move |s| s.gloves = v);
+            } else if let Some(v) = id.strip_prefix("boots:") {
+                let v = v.to_string();
+                update(app, move |s| s.boots = v);
+            } else if let Some(v) = id.strip_prefix("helm:") {
+                let v = v.to_string();
+                update(app, move |s| s.helm = v);
+            } else if let Some(v) = id.strip_prefix("mask:") {
+                let v = v.to_string();
+                update(app, move |s| s.mask = v);
             } else if let Some(v) = id.strip_prefix("outfit:") {
                 let v = v.to_string();
                 update(app, move |s| s.outfit = v);

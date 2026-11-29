@@ -16,6 +16,12 @@ Aksesoris (klik kanan → **Aksesoris**), ukurannya mengikuti benda asli (1u = 1
 - **Mouse**: Standar (118×62×38 mm) · Gaming (126×66×41 mm, RGB & tombol samping) · Tipis (114×57×21 mm) · Mini/travel (98×55×33 mm).
 - **Nampan**: Kayu (dengan bibir & pegangan) · Pastel · Desk mat · Tanpa nampan.
 
+Pakaian (klik kanan → **Pakaian**), semua slot bisa dipadukan:
+- **Kepala**: topi pesta, mahkota, pita, kacamata, headphone, helm taktis (shroud + mount NVG berengsel, tali dagu) dengan empat varian di *Jenis helm taktis*: high-cut balistik (rail ARC + headset) · bump karbon berventilasi · full-cut bersarung kain · klasik berjaring. NVG: binokular · monokular · 4 tabung · tanpa; *Turunkan NVG* untuk memakainya di depan mata.
+- **Masker**: half mask (respirator) · balaclava · buff kamuflase. Dibentuk dari kepala tiap karakter; mulut & hidung tertutup selama dipakai.
+- **Badan**: kaos bersablon · hoodie · jaket bomber · syal · seragam kamuflase · plate carrier · seragam + plate carrier.
+- **Kamuflase** (helm, masker, seragam, vest): coyote · ranger green · hitam · multi-kamo · woodland.
+
 Karakter: 🐹 Hamster · 🦎 Kadal · 🐰 Kelinci · 🩷 Axolotl (masing-masing dengan beberapa warna).
 
 **Stack:** Rust + Tauri 2 (backend, hook input global Win32 low-level; `rdev` di macOS/Linux) · Three.js (render 3D toon-shaded) · model hamster dari Blender (glTF) · WebView2.
@@ -50,6 +56,7 @@ npm run vendor
 node tools/serve.mjs        # buka http://localhost:8765
 # pose uji: ?pose=typing|float|focus|startle|sleep|pat|look|yawn|groom|wave|daydream|lookAround  &at=0..1
 #           &char=hamster|lizard|bunny|axolotl  &skin=...  &layout=azerty|qwertz  &swap=<karakter>  &freeze
+# pakaian:  &acc=helmet &helm=fast|bump|mich|pasgt &nvg=bino|mono|quad|none &nvgdown=1 &nvgfold=0 &mask=half|balaclava|gaiter &eyewear=goggles|gogglesAmber|gogglesClear &gloves=tactical|black|fingerless &boots=combat|black &outfit=combat|fullkit|chestrig|softshell|carrier|tee|hoodie|jacket|scarf &camo=...
 ```
 
 ## Fitur

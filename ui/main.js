@@ -155,8 +155,9 @@ function applySkin(charId, skinId) {
   const s = { ...DEFAULT_SKIN, ...(skins[skinId] || Object.values(skins)[0]) };
   for (const k of Object.keys(s)) if (M[k]) M[k].color.setHex(s[k]);
   if (!s.brow) M.brow.color.setHex(s.fur).multiplyScalar(0.55); // alis/lubang hidung = bulu lebih gelap
-  const sleeve = String(charId).startsWith('human') && OUTFIT_SLEEVE[state.settings?.outfit];
-  if (sleeve) M.limb.color.setHex(sleeve);
+  const sleeve = String(charId).startsWith('human') && sleeveOf(state.settings?.outfit);
+  if (sleeve) { M.limb.color.setHex(sleeve); M.belly.color.setHex(sleeve); }
+  if (sleeve && CAMO_OUTFITS.includes(state.settings?.outfit) && state.settings.outfit !== 'carrier') M.pants.color.setHex((CAMO[camoId] || CAMO.coyote).c[0]).multiplyScalar(0.9); // celana taktis // kemeja bawaan manusia (bahu, lengan) ikut warna pakaian
 }
 
 const solids = []; // mesh statis yang bisa diklik (sisanya tembus klik)
@@ -819,17 +820,20 @@ function buildRoundMouth() {
 // aksesori ditempel ke tulang kepala sehingga ikut menoleh/mengangguk. Koordinat dunia saat pose diam:
 // depan = +z, atas = +y. Override per karakter: CHARS[id].acc = { hatZ, hatScale }.
 let accAnchor = null, accGroup = null, accId = 'none';
+let maskGroup = null, maskId = 'none', faceCovered = false; // masker (slot terpisah dari aksesori kepala)
 /** Gaya rambut manusia: objek HairX_<gaya>_*; 'default' = bawaan gender. Topi/helm menyembunyikan jambul & cepol. */
 function refreshHair() {
   const s = state.settings || {};
   let style = s.hair || 'default';
   if (style === 'default') style = charId === 'human_f' ? 'long' : 'none';
-  const hat = ['helmet', 'party', 'crown'].includes(accId);
+  const hood = maskId === 'balaclava'; // balaclava menutup seluruh rambut
+  const hat = hood || ['helmet', 'party', 'crown'].includes(accId);
   model?.traverse((o) => {
     if (o.name.startsWith('HairTuft_')) o.visible = !hat;
-    else if (o.name.startsWith('HairX_')) o.visible = o.name.startsWith(`HairX_${style}_`) && !(hat && style === 'bun');
+    else if (o.name.startsWith('HairX_')) o.visible = !hood && o.name.startsWith(`HairX_${style}_`) && !(hat && style === 'bun');
   });
 }
+let helmBuilt = null; // varian helm taktis yang sedang terpasang
 let nvgRig = null, nvgBuilt = null; // engsel NVG helm (animasi naik/turun), tipe NVG yang sedang terpasang
 // Salinan statis (pose diam, koordinat dunia) dari mesh ber-rig untuk raycast cepat: raycast ke SkinnedMesh
 // menghitung skinning tiap titik untuk SETIAP sinar (sangat lambat). yMin: buang segitiga di bawah ketinggian ini.
@@ -934,6 +938,7 @@ function measureAccAnchor(m, headBone) {
     ry: Math.max(autoTop.y - hy, 0.2) * 1.07 + 0.03,
     rz: (front && back ? (front.z - back.z) / 2 : halfW) * 1.07 + 0.02,
     heads: helmHeads,
+    cups: SIDES.map(([s]) => m.getObjectByName(`HumanEar_${s}`)).filter(Boolean).map((o) => new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3())),
     // Telinga di atas/samping kepala (hamster, kucing, kelinci, insang axolotl): helm diberi lubang supaya mencuat
     ears: SIDES.map(([s]) => m.getObjectByName(`Ear_${s}`)).filter(Boolean).map((o) => {
       const b = new THREE.Box3().setFromObject(o);
@@ -949,7 +954,14 @@ function measureAccAnchor(m, headBone) {
     helm.rz = eyeRad * 1.15 + 0.06;
     helm.smooth = true;
   }
-  return { headBone, toBone, top, topUp, bowPt, bowSide: !ear && !m.getObjectByName('Hair'), phoneZ, helm, eyeL, eyeR, eyeRad, eyeMid, halfW, hatScale: cfg.hatScale ?? 1 };
+  // Masker & tali dagu membungkus wajah: sumbu tegak di tengah kepala, "khatulistiwa" sedikit di atas mata
+  const mouthObj = m.getObjectByName('Mouth_0') || m.getObjectByName('MouthOpen') || m.getObjectByName('MouthRim'); // garis mulut tertutup
+  const wrap = {
+    c: new THREE.Vector3(0, eyeMid.y + eyeRad * 1.3 + 0.03, front && back ? (front.z + back.z) / 2 : autoTop.z),
+    heads,
+    chinY: mouthObj ? new THREE.Box3().setFromObject(mouthObj).min.y : eyeMid.y - eyeRad * 3,
+  };
+  return { headBone, toBone, top, topUp, bowPt, bowSide: !ear && !m.getObjectByName('Hair'), phoneZ, helm, wrap, eyeL, eyeR, eyeRad, eyeMid, halfW, hatScale: cfg.hatScale ?? 1 };
 }
 const ACC_MAT = {
   party: () => toon(0xff7fb0), stripe: () => toon(0xfff3a8), pom: () => toon(0xffffff),
@@ -1019,12 +1031,182 @@ function rbox(w, h, d, mat, r = 0.25) {
   g.computeVertexNormals();
   return new THREE.Mesh(g, mat);
 }
+/** Cakram (baut, tutup, filter) dengan sumbu +z, siap ditempel menghadap normal permukaan. */
+function discZ(r, h, mat, seg = 12) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, seg), mat);
+  m.geometry.rotateX(Math.PI / 2);
+  return m;
+}
+/** Pita datar (tali, rail) mengikuti deretan titik { p, n }: lebar w melintang arah pita, tebal th ke arah normal n. */
+function ribbon(pts, w, th, mat) {
+  const pos = [], idx = [], N = pts.length, t = new THREE.Vector3(), b = new THREE.Vector3();
+  for (let i = 0; i < N; i++) {
+    const { p, n } = pts[i];
+    t.copy(pts[Math.min(N - 1, i + 1)].p).sub(pts[Math.max(0, i - 1)].p).normalize();
+    b.crossVectors(n, t).normalize().multiplyScalar(w / 2);
+    for (const [sb, sn] of [[-1, 0], [1, 0], [1, 1], [-1, 1]]) pos.push(p.x + b.x * sb + n.x * th * sn, p.y + b.y * sb + n.y * th * sn, p.z + b.z * sb + n.z * th * sn);
+  }
+  for (let i = 0; i < N - 1; i++) for (let k = 0; k < 4; k++) {
+    const a = i * 4 + k, a2 = i * 4 + ((k + 1) % 4);
+    idx.push(a, a + 4, a2, a2, a + 4, a2 + 4);
+  }
+  const e = (N - 1) * 4;
+  idx.push(0, 1, 2, 0, 2, 3, e, e + 2, e + 1, e, e + 3, e + 2);
+  let geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo = geo.toNonIndexed(); // sisi-sisi tajam (bukan dibulatkan oleh normal bersama)
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, mat);
+  m.material.side = THREE.DoubleSide;
+  return m;
+}
+/** Peta permukaan kepala untuk benda yang membungkus wajah (masker, tali dagu), dihitung sekali lewat semua titik
+ *  mesh kepala. Di bawah "khatulistiwa" (tinggi c.y): silindris, (sudut u, tinggi y) -> jari-jari mendatar terluar.
+ *  Di atasnya: kubah, (u, elevasi) -> jarak dari c. u = 0 di depan, +x ke kanan. */
+function headField(c, heads) {
+  const BU = 72, BY = 44, BE = 20, DEPTH = 1.1, TAU = Math.PI * 2;
+  const cyl = new Float32Array(BU * BY).fill(-1), dom = new Float32Array(BU * (BE + 1)).fill(-1);
+  const v = new THREE.Vector3();
+  for (const h of heads) h.traverse((o) => {
+    if (!o.isMesh) return;
+    const pos = o.geometry.attributes.position, mw = o.matrixWorld;
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(mw).sub(c);
+      const bu = Math.floor(((Math.atan2(v.x, v.z) + Math.PI) / TAU) * BU) % BU, rh = Math.hypot(v.x, v.z);
+      if (v.y < 0) {
+        const by = Math.floor(((v.y + DEPTH) / DEPTH) * BY);
+        if (by >= 0 && rh > cyl[by * BU + bu]) cyl[by * BU + bu] = rh;
+      } else {
+        const k = Math.min(BE, Math.round((Math.atan2(v.y, rh) / (Math.PI / 2)) * BE)) * BU + bu, r = v.length();
+        if (r > dom[k]) dom[k] = r;
+      }
+    }
+  });
+  const tidy = (a, rows) => {
+    for (let pass = 0; pass < 8; pass++) for (let j = 0; j < rows; j++) for (let i = 0; i < BU; i++) { // isi sel kosong dari tetangga
+      if (a[j * BU + i] >= 0) continue;
+      let sum = 0, n = 0;
+      for (const [di, dj] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const j2 = j + dj; if (j2 < 0 || j2 >= rows) continue;
+        const r2 = a[j2 * BU + ((i + di + BU) % BU)]; if (r2 >= 0) { sum += r2; n++; }
+      }
+      if (n) a[j * BU + i] = sum / n;
+    }
+    for (let i = 0; i < a.length; i++) if (a[i] < 0) a[i] = 0.3;
+    const src = a.slice(); // haluskan sedikit (tangga antar sel)
+    for (let j = 0; j < rows; j++) for (let i = 0; i < BU; i++) {
+      const jm = Math.max(0, j - 1), jp = Math.min(rows - 1, j + 1);
+      const soft = src[j * BU + i] * 0.4 + (src[j * BU + ((i + 1) % BU)] + src[j * BU + ((i + BU - 1) % BU)] + src[jm * BU + i] + src[jp * BU + i]) * 0.15;
+      a[j * BU + i] = Math.max(src[j * BU + i], soft); // hanya menggembung: kain tidak pernah masuk ke dalam kepala (mis. di lekuk dagu)
+    }
+  };
+  tidy(cyl, BY); tidy(dom, BE + 1);
+  // Kain menggantung dari dagu, tidak menempel ke bawah dagu: ke arah bawah jari-jari tidak boleh menyusut terlalu
+  // cepat (kepala bulat manusia melengkung tajam ke leher; tanpa ini kain memotong lengkung dagu).
+  for (let j = BY - 2; j >= 0; j--) for (let i = 0; i < BU; i++) cyl[j * BU + i] = Math.max(cyl[j * BU + i], cyl[(j + 1) * BU + i] - 0.03);
+  const lerpU = (a, row, u) => {
+    const f = ((((u + Math.PI) / TAU) % 1) + 1) % 1 * BU - 0.5, i0 = Math.floor(f), t = f - i0;
+    const at = (i) => a[row * BU + (((i % BU) + BU) % BU)];
+    return at(i0) * (1 - t) + at(i0 + 1) * t;
+  };
+  const rCyl = (u, y) => {
+    const f = THREE.MathUtils.clamp(((y + DEPTH) / DEPTH) * BY - 0.5, 0, BY - 1), j = Math.min(BY - 2, Math.floor(f)), t = f - j;
+    return lerpU(cyl, j, u) * (1 - t) + lerpU(cyl, j + 1, u) * t;
+  };
+  const rDom = (u, el) => {
+    const f = THREE.MathUtils.clamp((el / (Math.PI / 2)) * BE, 0, BE), j = Math.min(BE - 1, Math.floor(f)), t = f - j;
+    return lerpU(dom, j, u) * (1 - t) + lerpU(dom, j + 1, u) * t;
+  };
+  return {
+    /** Titik permukaan relatif c, digeser keluar `off`. s < 0: tinggi (silindris); s >= 0: elevasi kubah (radian). */
+    at(u, s, off = 0) {
+      if (s < 0) { const r = rCyl(u, s) + off; return new THREE.Vector3(Math.sin(u) * r, s, Math.cos(u) * r); }
+      const r = rDom(u, s) + off, ce = Math.cos(s);
+      return new THREE.Vector3(Math.sin(u) * ce * r, Math.sin(s) * r, Math.cos(u) * ce * r);
+    },
+  };
+}
+/** Kain yang membungkus kepala: kolom = sudut u (u0..u1), baris = rows(u) -> daftar s dari bawah ke atas (lihat
+ *  headField.at). Baris pertama & terakhir tetap (tepi rapi), sisanya dihaluskan. pole: baris teratas = puncak. */
+function headCloth(F, { u0 = -Math.PI, u1 = Math.PI, nu = 72, rows, off, mat, holes = [], pole = false, uvScale = [3, 1.5] }) {
+  const closed = u1 - u0 > Math.PI * 2 - 1e-3, cols = nu + 1, at = (i, j) => j * cols + i;
+  const colS = [];
+  for (let i = 0; i <= nu; i++) colS.push(rows(u0 + (u1 - u0) * (i / nu)));
+  const nv = colS[0].length;
+  let verts = [];
+  for (let j = 0; j < nv; j++) for (let i = 0; i <= nu; i++) verts.push(F.at(u0 + (u1 - u0) * (i / nu), colS[i][j], off));
+  for (let pass = 0; pass < 2; pass++) {
+    const nx = verts.map((p) => p.clone());
+    for (let j = 1; j < nv - 1; j++) for (let i = closed ? 0 : 1; i < nu; i++) {
+      const l = verts[at(closed ? (i + nu - 1) % nu : i - 1, j)], r = verts[at(i + 1, j)];
+      nx[at(i, j)] = verts[at(i, j)].clone().multiplyScalar(0.5).add(l.clone().add(r).multiplyScalar(0.25)); // hanya mendatar: tidak menarik kain masuk ke lekuk dagu
+    }
+    if (closed) for (let j = 0; j < nv; j++) nx[at(nu, j)] = nx[at(0, j)].clone();
+    verts = nx;
+  }
+  if (pole) {
+    const top = verts.slice((nv - 1) * cols).reduce((a, p) => a.add(p), new THREE.Vector3()).multiplyScalar(1 / cols);
+    for (let i = 0; i <= nu; i++) verts[at(i, nv - 1)] = top.clone();
+  }
+  const inHole = (...ids) => {
+    if (!holes.length) return false;
+    const m = ids.reduce((a, id) => a.add(verts[id]), new THREE.Vector3()).normalize();
+    return holes.some((h) => m.angleTo(h.dir) < h.ang);
+  };
+  const idx = [], uvs = [];
+  for (let j = 0; j < nv - 1; j++) for (let i = 0; i < nu; i++) {
+    if (!inHole(at(i, j), at(i + 1, j), at(i, j + 1))) idx.push(at(i, j), at(i + 1, j), at(i, j + 1));
+    if (!inHole(at(i + 1, j), at(i + 1, j + 1), at(i, j + 1))) idx.push(at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+  }
+  for (let j = 0; j < nv; j++) for (let i = 0; i <= nu; i++) uvs.push((i / nu) * uvScale[0], (j / (nv - 1)) * uvScale[1]);
+  const geo = new THREE.BufferGeometry().setFromPoints(verts);
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(idx);
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, mat);
+  m.material.side = THREE.DoubleSide;
+  m.userData.grid = { verts, at, nu, nv };
+  return m;
+}
+/** Kelim / jahitan: tabung tipis melewati titik-titik tepi kain. */
+function clothEdge(pts, r, mat, closed = false) {
+  return new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts.map((p) => p.clone()), closed), pts.length * 3, r, 6, closed), mat);
+}
+/** Lensa objektif NVG: kaca gelap dengan pantulan lapisan hijau-ungu (bukan hijau polos). */
+let nvgLens = null;
+function nvgLensTex() {
+  if (nvgLens) return nvgLens;
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(56, 54, 4, 64, 64, 64);
+  grad.addColorStop(0, '#0a1238'); grad.addColorStop(0.34, '#1b3fb5'); grad.addColorStop(0.62, '#3f86ff');
+  grad.addColorStop(0.85, '#7658cc'); grad.addColorStop(1, '#131120');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 128, 128);
+  g.strokeStyle = 'rgba(200,255,225,0.55)'; g.lineWidth = 5; g.lineCap = 'round';
+  g.beginPath(); g.arc(64, 64, 44, Math.PI * 1.08, Math.PI * 1.42); g.stroke();
+  g.fillStyle = 'rgba(255,255,255,0.85)';
+  g.beginPath(); g.ellipse(84, 42, 7, 4.5, -0.6, 0, Math.PI * 2); g.fill();
+  nvgLens = new THREE.CanvasTexture(c);
+  nvgLens.colorSpace = THREE.SRGBColorSpace;
+  return nvgLens;
+}
 /** Letakkan topi di puncak kepala, miring mengikuti permukaan + kemiringan gaya `roll`. */
 function seatHat(A, g, roll, sink) {
   const up = new THREE.Vector3(0, 1, 0).lerp(A.topUp, 0.6).normalize();
   g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), up).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), roll));
   g.position.copy(A.top).addScaledVector(up, -sink);
 }
+// Varian helm taktis (id sama dengan menu di src-tauri/src/main.rs: HELMS). arch = potongan di atas telinga,
+// side/back/front = seberapa jauh tepi turun di samping/belakang/depan, flare = tepi melebar keluar.
+const HELMS = {
+  fast: { arch: 0.17, side: -0.09, back: 0.5, rails: true, headset: true, topVelcro: true },  // high-cut balistik
+  bump: { arch: 0.21, side: -0.05, back: 0.36, rails: true, headset: true, vents: true, thin: 0.78 }, // bump karbon berventilasi
+  mich: { arch: 0, side: -0.3, back: 0.5, cover: true },                                      // full-cut bersarung kain
+  pasgt: { arch: 0, side: -0.38, back: 0.44, front: -0.03, flare: 0.08, cover: true, net: true }, // klasik, tepi melebar
+};
 const ACCESSORIES = {
   none: null,
   // Topi pesta kerucut bergaris + pompom, sedikit miring
@@ -1113,14 +1295,16 @@ const ACCESSORIES = {
     const { c, rx, ry, rz, heads } = A.helm;
     const tan = ACC_MAT.tan(), black = ACC_MAT.black(), velcro = ACC_MAT.velcro(), od = ACC_MAT.od();
     const S = Math.min(1.2, (rx + rz) / 2 / 0.75); // skala detail relatif kepala hamster
-    const OFF = 0.15 * Math.max(0.7, S), CUT = 0.42; const D = 0.7 * S; // helm besar ala chibi; D = skala detail const D = 0.7 * S; // D: skala detail (NVG, rail) // jarak tempurung dari kulit; tinggi potongan samping
+    const HS = HELMS[A.helmStyle] || HELMS.fast;
+    const OFF = 0.15 * Math.max(0.7, S) * (HS.thin || 1), D = 0.7 * S; // OFF: jarak tempurung dari kulit (helm besar ala chibi); D: skala detail (NVG, rail)
     const rc = new THREE.Raycaster();
     // Tepi helm yang DIPAKAI (bukan ditaruh): depan setinggi alis, samping turun sampai pangkal telinga dengan
     // lekukan high-cut kecil, belakang turun jauh ke tengkuk. v < 0 = di bawah bidang pusat helm.
     const vMin = (u) => {
-      const side = Math.abs(Math.sin(u)), back = Math.max(0, -Math.cos(u));
-      const notch = 0.1 * Math.exp(-(((Math.abs(((u + Math.PI) % (Math.PI * 2)) - Math.PI) - 1.5) / 0.3) ** 2)); // lekukan di atas telinga
-      return -0.12 * side * side - 0.5 * Math.pow(back, 1.3) + notch;
+      const a = Math.abs((((u + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI); // 0 = depan .. PI = belakang
+      const side = Math.sin(a), back = Math.max(0, -Math.cos(a));
+      const arch = HS.arch * Math.exp(-(((a - 1.5) / 0.4) ** 2)); // potongan high-cut: tepi naik melengkung di atas telinga
+      return HS.side * side * side - HS.back * Math.pow(back, 1.3) + arch + (HS.front || 0) * Math.max(0, Math.cos(a));
     };
     // Titik tempurung (lokal terhadap c) untuk sudut keliling u (0 = depan, +x kanan) & elevasi v (0..1)
     // Peta radial kepala: tiap titik mesh kepala dipetakan ke arah (u, el) dari pusat helm, simpan jarak TERLUAR
@@ -1173,7 +1357,7 @@ const ACCESSORIES = {
     const NU = 56, NV = 18, verts = [], idx = [];
     for (let j = 0; j <= NV; j++) for (let i = 0; i <= NU; i++) {
       const u = (i / NU) * Math.PI * 2, vm = vMin(u), v = vm + (1 - vm) * (j / NV);
-      verts.push(surf(u, v).p);
+      verts.push(surf(u, v, (HS.flare || 0) * Math.max(0, 1 - j / 5) ** 2).p); // flare: tepi melebar keluar (helm klasik)
     }
     const at = (i, j) => j * (NU + 1) + i;
     for (let pass = 0; pass < 2; pass++) { // haluskan benjolan (jambul, pipi) supaya tempurung mulus
@@ -1211,16 +1395,23 @@ const ACCESSORIES = {
     g.add(addOutline(shell, 0.014));
     // Titik pada tempurung (ikut penghalusan): interpolasi dari grid
     const onShell = (u, v, out = 0) => {
-      const i = Math.round((((u % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * NU);
-      const vm = vMin(u), j = Math.round(THREE.MathUtils.clamp((v - vm) / (1 - vm), 0, 1) * NV);
-      const el = v * Math.PI / 2, p = verts[at(i, j)];
+      const fu = (((u % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * NU, i0 = Math.floor(fu) % NU;
+      const col = (i) => { // titik di kolom grid i pada elevasi v (interpolasi antar baris)
+        const vm = vMin((i / NU) * Math.PI * 2), fj = THREE.MathUtils.clamp((v - vm) / (1 - vm), 0, 1) * NV, j0 = Math.min(NV - 1, Math.floor(fj));
+        return verts[at(i, j0)].clone().lerp(verts[at(i, j0 + 1)], fj - j0);
+      };
+      const el = v * Math.PI / 2, p = col(i0).lerp(col(i0 + 1), fu - Math.floor(fu));
       const n = new THREE.Vector3(Math.sin(u) * Math.cos(el) * rx, Math.sin(el) * ry, Math.cos(u) * Math.cos(el) * rz).normalize();
-      return { p: p.clone().addScaledVector(n, out), n };
+      return { p: p.addScaledVector(n, out), n };
     };
     const stick = (obj, u, v, out) => {
       const { p, n } = onShell(u, v, out);
       obj.position.copy(p);
-      obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      if (Math.abs(n.y) > 0.93) obj.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      else { // tegak: sumbu y benda tetap mengarah ke atas (patch & pouch di belakang tidak miring)
+        const bx = new THREE.Vector3(0, 1, 0).cross(n).normalize(), by = n.clone().cross(bx);
+        obj.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(bx, by, n));
+      }
       g.add(obj);
       return obj;
     };
@@ -1228,144 +1419,328 @@ const ACCESSORIES = {
     const rimPts = [];
     for (let i = 0; i < NU; i++) rimPts.push(verts[at(i, 0)].clone());
     g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rimPts, true), 112, 0.02 * S, 8, true), black));
-    // Panel velcro atas + belakang-samping
-    stick(rbox(0.32 * S, 0.2 * S, 0.012, velcro, 0.45), 0, 0.72, -0.002); // rata dengan kubah, tidak mencuat
+    const dark = toon(0x17181b), steel = toon(0x4a4d55), knurl = toon(0x3a3d44), rubber = toon(0x1b1c1f);
+    const Z = new THREE.Vector3(0, 0, 1), rf = rz + OFF; // rf: jari-jari tempurung di depan (ubah mm -> sudut)
+    // Panel velcro: atas (high-cut) + belakang-samping (tempat patch)
+    if (HS.topVelcro) stick(rbox(0.32 * S, 0.2 * S, 0.012, velcro, 0.45), 0, 0.72, -0.002); // rata dengan kubah, tidak mencuat
     stick(rbox(0.3 * S, 0.2 * S, 0.02, velcro, 0.4), Math.PI * 0.78, 0.5, 0.01);
     stick(rbox(0.3 * S, 0.2 * S, 0.02, velcro, 0.4), -Math.PI * 0.78, 0.5, 0.01);
-    // Rail samping mengikuti lengkung tempurung, di atas potongan high-cut
+    const railV = (u) => vMin(u) + 0.15;
     for (const sx of [-1, 1]) {
+      // Baut tali dagu depan & belakang
+      stick(discZ(0.024 * S, 0.014, steel), sx * 0.42, vMin(sx * 0.42) + 0.17, 0.006);
+      stick(discZ(0.024 * S, 0.014, steel), sx * 2.5, vMin(sx * 2.5) + 0.2, 0.006);
+      if (!HS.rails) continue;
+      // Rail ARC: bilah pipih mengikuti lengkung potongan telinga, slot aksesori, sayap depan (kait bungee),
+      // bungee retensi NVG dari rail ke shroud.
       const pts = [];
-      for (let i = 0; i <= 12; i++) { const u = sx * (0.6 + i * 0.13); pts.push(onShell(u, vMin(u) + 0.14, 0.03).p); }
-      g.add(addOutline(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 32, 0.022 * S, 6), black), 0.006));
+      for (let i = 0; i <= 11; i++) { const u = sx * (0.62 + i * 0.11); pts.push(onShell(u, railV(u), 0.004)); }
+      g.add(addOutline(ribbon(pts, 0.085 * S, 0.04 * S, black), 0.006));
+      for (const i of [2, 5, 8]) { const u = sx * (0.62 + i * 0.11); stick(rbox(0.085 * S, 0.03 * S, 0.012, dark, 0.3), u, railV(u), 0.04 * S + 0.002); }
+      const uw = sx * 0.6;
+      addOutline(stick(rbox(0.07 * S, 0.12 * S, 0.05 * S, black, 0.3), uw, railV(uw), 0.02 * S), 0.006);
+      const bp = [];
+      for (let i = 0; i <= 8; i++) { const t = i / 8; bp.push(onShell(sx * (0.58 - t * 0.46), railV(uw) + (0.15 - railV(uw)) * t, 0.022).p); }
+      g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(bp), 24, 0.011 * S, 6), ACC_MAT.od()));
     }
-    // Lampu di rail kanan (menghadap depan), strobo di rail kiri
+    // Bump karbon: lubang ventilasi memanjang di kubah + punggung tengah dari depan ke belakang
+    if (HS.vents) {
+      for (const sx of [-1, 1]) for (const [u, v] of [[0.4, 0.5], [0.95, 0.55], [1.6, 0.6], [2.25, 0.5]]) stick(rbox(0.05 * S, 0.17 * S, 0.014, dark, 0.45), sx * u, v, 0.001);
+      const ridge = [];
+      for (let i = 0; i <= 20; i++) { const t = i / 20; ridge.push(onShell(t < 0.5 ? 0.0001 : Math.PI, t < 0.5 ? 0.32 + t * 1.36 : 1 - (t - 0.5) * 1.5, 0.002)); }
+      g.add(ribbon(ridge, 0.11 * S, 0.014, ACC_MAT.tanDark()));
+    }
+    // Sarung kain (full-cut / klasik): jahitan sarung + pita elastis keliling dengan dua "mata kucing" berpendar di
+    // belakang. Klasik: tambah jaring kamuflase (garis silang) di kubah.
+    if (HS.cover) {
+      const seamMat = ACC_MAT.tanDark();
+      for (const u of [0.8, -0.8, 2.35, -2.35]) {
+        const sp = [];
+        for (let i = 0; i <= 10; i++) sp.push(onShell(u, vMin(u) + 0.04 + (0.96 - vMin(u)) * (i / 10), 0.004).p);
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(sp), 30, 0.007, 5), seamMat));
+      }
+      const band = [];
+      for (let i = 0; i <= NU; i++) { const u = (i / NU) * Math.PI * 2; band.push(onShell(u, vMin(u) + 0.2, 0.004)); }
+      g.add(addOutline(ribbon(band, 0.075 * S, 0.014, od), 0.006));
+      for (const du of [-0.17, 0.17]) stick(rbox(0.09 * S, 0.045 * S, 0.012, basic(0xe6f08a), 0.3), Math.PI + du, vMin(Math.PI) + 0.2, 0.02);
+      if (HS.net) for (const dir of [-1, 1]) for (let k = 0; k < 7; k++) {
+        const np = [];
+        for (let i = 0; i <= 12; i++) { const t = i / 12; np.push(onShell((k / 7) * Math.PI * 2 + dir * t * 1.5, 0.3 + t * 0.62, 0.005).p); }
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(np), 24, 0.005, 4), seamMat));
+      }
+    }
+    // Lampu di rail kanan (menghadap depan), strobo di panel velcro belakang kiri
     {
-      const { p } = onShell(1.0, vMin(1.0) + 0.14, 0.09 * D);
-      const torch = new THREE.Mesh(new THREE.CylinderGeometry(0.045 * D, 0.05 * D, 0.22 * D, 14), black);
-      torch.rotation.x = Math.PI / 2;
-      torch.position.copy(p);
-      g.add(addOutline(torch, 0.008));
-      const lens = new THREE.Mesh(new THREE.CircleGeometry(0.04 * D, 14), basic(0xfff4c2));
-      lens.position.copy(p).add(new THREE.Vector3(0, 0, 0.11 * D + 0.003));
-      g.add(lens);
-      stick(rbox(0.11 * D, 0.09 * D, 0.07 * D, od, 0.3), -1.75, vMin(-1.75) + 0.22, 0.05);
+      if (HS.rails) {
+        const { p } = onShell(1.0, railV(1.0), 0.04 * S + 0.05 * D);
+        const torch = new THREE.Mesh(new THREE.CylinderGeometry(0.045 * D, 0.05 * D, 0.22 * D, 14), black);
+        torch.rotation.x = Math.PI / 2;
+        torch.position.copy(p);
+        g.add(addOutline(torch, 0.008));
+        const bezel = new THREE.Mesh(new THREE.TorusGeometry(0.045 * D, 0.01 * D, 6, 16), knurl);
+        bezel.position.copy(p).add(new THREE.Vector3(0, 0, 0.1 * D));
+        g.add(bezel);
+        const lens = new THREE.Mesh(new THREE.CircleGeometry(0.04 * D, 14), basic(0xfff4c2));
+        lens.position.copy(p).add(new THREE.Vector3(0, 0, 0.11 * D + 0.003));
+        g.add(lens);
+      }
+      const strobe = stick(rbox(0.11 * D, 0.09 * D, 0.06 * D, od, 0.3), -Math.PI * 0.78, 0.5, 0.02 + 0.03 * D);
+      const dome = new THREE.Mesh(new THREE.SphereGeometry(0.035 * D, 10, 8), basic(0xe9f3ff, { transparent: true, opacity: 0.8 }));
+      dome.position.z = 0.03 * D;
+      strobe.add(dome);
     }
-    // Shroud NVG (depan, tepat di atas tepi) + mount berengsel + NVG pilihan (binokular/monokular/4 tabung).
-    // NVG dibangun dalam posisi TURUN: tiap tabung tepat di depan mata karakter (jarak & ukuran ikut mata),
-    // lalu diputar pada engsel mount untuk posisi NAIK. Animasi naik/turun di loop (nvgRig).
-    stick(rbox(0.3 * D, 0.17 * D, 0.035, black, 0.35), 0, 0.12, 0.015);
+    // Shroud NVG: pelat tiga baut dengan rongga dovetail, tepat di atas tepi depan. Mount berengsel + NVG pilihan
+    // (binokular / monokular / 4 tabung). NVG dibangun dalam posisi TURUN: tiap tabung tepat di depan mata karakter
+    // (jarak & ukuran ikut mata), lalu diputar pada engsel mount untuk posisi NAIK. Animasi naik/turun di loop (nvgRig).
+    stick(rbox(0.3 * D, 0.2 * D, 0.03, black, 0.3), 0, 0.13, 0.012);
+    stick(rbox(0.16 * D, 0.13 * D, 0.02, dark, 0.2), 0, 0.125, 0.03);
+    for (const [dx, dy] of [[-0.115, -0.06], [0.115, -0.06], [0, 0.075]]) stick(discZ(0.016 * D, 0.012, steel, 8), (dx * D) / rf, 0.13 + (dy * D) / (rf * 1.57), 0.03);
     const nvgType = A.nvg?.type || 'bino';
     if (nvgType !== 'none') {
       const m0 = onShell(0, 0.13, 0.06 * D);
-      const mount = rbox(0.18 * D, 0.13 * D, 0.11 * D, black, 0.3);
+      const mount = rbox(0.2 * D, 0.14 * D, 0.11 * D, black, 0.3);
       mount.position.copy(m0.p);
       g.add(addOutline(mount, 0.008));
       const H = m0.p.clone().add(new THREE.Vector3(0, -0.02 * D, 0.07 * D)); // engsel
       const pivot = new THREE.Group();
       pivot.position.copy(H);
       g.add(pivot);
-      const put = (obj, worldLocal) => { obj.position.copy(worldLocal).sub(H); pivot.add(obj); return obj; };
-      const eL = A.eyeL.clone().sub(c), eR = A.eyeR.clone().sub(c);
-      const tr = THREE.MathUtils.clamp(A.eyeRad * 0.78, 0.055, 0.14); // jari-jari tabung ~ besar mata
-      const L = Math.max(0.2, tr * 2.6); // panjang tabung
-      const zEye = Math.max(eL.z, eR.z) + A.eyeRad * 0.9 + 0.05; // okuler sedikit di depan mata
-      const tubeAt = (x, y, r, yaw = 0) => {
-        const tg = new THREE.Group();
-        const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r * 1.08, L, 20), black);
-        body.rotation.x = Math.PI / 2;
-        body.position.z = L / 2;
-        tg.add(addOutline(body, 0.008));
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(r * 1.02, r * 0.14, 8, 24), ACC_MAT.od()); // cincin fokus
-        ring.position.z = L * 0.78;
-        tg.add(ring);
-        const lens = new THREE.Mesh(new THREE.CircleGeometry(r * 0.82, 24), ACC_MAT.lensG()); // lensa objektif
-        lens.position.z = L + 0.004;
-        tg.add(lens);
-        const glint = new THREE.Mesh(new THREE.CircleGeometry(r * 0.22, 12), basic(0xd8ffe4));
-        glint.position.set(r * 0.3, r * 0.3, L + 0.006);
-        tg.add(glint);
-        const cup = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.95, r * 0.85, r * 0.6, 20, 1, true), ACC_MAT.od()); // karet okuler
-        cup.material.side = THREE.DoubleSide;
-        cup.rotation.x = Math.PI / 2;
-        cup.position.z = -r * 0.25;
-        tg.add(cup);
-        tg.rotation.y = yaw;
-        return put(tg, new THREE.Vector3(x, y, zEye));
+      const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.03 * D, 0.03 * D, 0.25 * D, 10), steel); // pin engsel
+      pin.rotation.z = Math.PI / 2;
+      pivot.add(pin);
+      // car = kereta NVG (tabung + bridge): ikut berputar di engsel, dan saat NAIK ditarik merapat ke engsel supaya
+      // unit duduk ringkas tepat di atas tepi helm (lengan mount chibi jauh lebih panjang dari aslinya).
+      const car = new THREE.Group();
+      pivot.add(car);
+      const put = (obj, worldLocal) => { obj.position.copy(worldLocal).sub(H); car.add(obj); return obj; };
+      const link = (p0, p1, w, h, mat) => { // balok penghubung dari p0 ke p1
+        const d = p1.clone().sub(p0), m = rbox(w, h, d.length(), mat, 0.35);
+        m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d.clone().normalize());
+        return put(addOutline(m, 0.007), p0.clone().add(p1).multiplyScalar(0.5));
       };
-      const eyeY = (eL.y + eR.y) / 2;
-      let xs;
-      if (nvgType === 'mono') { tubeAt(eR.x, eR.y, tr); xs = [eR.x]; }
-      else if (nvgType === 'quad') { // 2 tabung depan + 2 tabung samping menyerong keluar (panoramik)
-        tubeAt(eL.x, eL.y, tr * 0.9); tubeAt(eR.x, eR.y, tr * 0.9);
-        const out = Math.abs(eR.x - eL.x) * 0.5 + tr * 1.7;
-        tubeAt(-out, eyeY + tr * 0.1, tr * 0.8, -0.4); tubeAt(out, eyeY + tr * 0.1, tr * 0.8, 0.4);
-        xs = [-out, eL.x, eR.x, out];
-      } else { tubeAt(eL.x, eL.y, tr); tubeAt(eR.x, eR.y, tr); xs = [eL.x, eR.x]; }
-      // Jembatan di atas tabung + lengan ke engsel
-      const x0 = Math.min(...xs), x1 = Math.max(...xs);
-      const bridgeP = new THREE.Vector3((x0 + x1) / 2, eyeY + tr * 1.05, zEye + L * 0.35);
-      put(addOutline(rbox(x1 - x0 + tr * 1.2, tr * 0.7, L * 0.5, black, 0.35), 0.008), bridgeP);
-      const armTop = new THREE.Vector3(0, -0.01, 0.02);
-      const armBot = bridgeP.clone().sub(H).add(new THREE.Vector3(-(x0 + x1) / 2, tr * 0.3, -L * 0.1));
-      const arm = rbox(0.09 * D, Math.max(0.05, armTop.distanceTo(armBot)), 0.06 * D, black, 0.3);
-      arm.position.copy(armTop).add(armBot).multiplyScalar(0.5);
-      arm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), armTop.clone().sub(armBot).normalize());
+      const eL = A.eyeL.clone().sub(c), eR = A.eyeR.clone().sub(c);
+      // Susunan mengikuti alat asli: palang bridge lebar di atas, tiap sisi satu pod yang digantung pada engsel di
+      // bawah palang. Panoramik (GPNVG-18): tiap pod berisi dua tabung (tabung luar menyerong keluar) dengan satu
+      // okuler oval gabungan. Pod bisa DILIPAT: saat NVG naik, tiap pod berputar ke samping pada engselnya.
+      const tr = THREE.MathUtils.clamp(A.eyeRad * 0.72, 0.06, 0.125); // jari-jari tabung
+      const L = tr * 3.4; // panjang tabung
+      const zEye = Math.max(eL.z, eR.z) + A.eyeRad * 0.9 + 0.05; // okuler sedikit di depan mata
+      const lensMat = () => basic(0xffffff, { map: nvgLensTex() });
+      const V = (x, y, z) => new THREE.Vector3(x, y, z);
+      const into = (grp, origin) => (obj, w) => { obj.position.copy(w).sub(origin); grp.add(obj); return obj; };
+      const lugGeo = new THREE.BoxGeometry(1, 1, 1);
+      // Satu tabung: profil putar (okuler -> rumah tabung -> cincin fokus -> bel lensa objektif), cincin fokus
+      // bergerigi kotak-kotak, lensa objektif masuk sedikit di dalam bel, karet okuler + pendar fosfor di sisi mata.
+      const tube = (add, x, y, r, { yaw = 0, len = L, z0 = 0, ocular = true } = {}) => {
+        const tg = new THREE.Group();
+        const prof = [[0, 0.0], [0.72, 0.0], [0.72, 0.1], [0.9, 0.14], [0.9, 0.58], [1.0, 0.6], [1.0, 0.84], [0.92, 0.86], [0.92, 0.88],
+          [1.14, 0.91], [1.14, 1.0], [0.98, 1.0], [0.94, 0.94]].map(([pr, pz]) => new THREE.Vector2(pr * r, pz * len));
+        const body = new THREE.Mesh(new THREE.LatheGeometry(prof, 24), black);
+        body.geometry.rotateX(Math.PI / 2); // sumbu putar -> +z (arah pandang)
+        tg.add(addOutline(body, 0.008));
+        for (let i = 0; i < 12; i++) { // gerigi cincin fokus
+          const an = (i / 12) * Math.PI * 2, lug = new THREE.Mesh(lugGeo, knurl);
+          lug.scale.set(r * 0.36, r * 0.16, len * 0.17);
+          lug.position.set(Math.cos(an) * r * 1.03, Math.sin(an) * r * 1.03, len * 0.72);
+          lug.rotation.z = an - Math.PI / 2;
+          tg.add(lug);
+        }
+        const lens = new THREE.Mesh(new THREE.CircleGeometry(r * 0.95, 24), lensMat());
+        lens.position.z = len * 0.945;
+        tg.add(lens);
+        if (ocular) {
+          const cup = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.74, r * 0.96, r * 0.6, 20, 1, true), rubber); // karet okuler
+          cup.material.side = THREE.DoubleSide;
+          cup.rotation.x = Math.PI / 2;
+          cup.position.z = -r * 0.28;
+          tg.add(cup);
+          const glow = new THREE.Mesh(new THREE.CircleGeometry(r * 0.5, 16), basic(0x74f7a4)); // layar fosfor
+          glow.rotation.y = Math.PI;
+          glow.position.z = -0.004;
+          tg.add(glow);
+        }
+        tg.rotation.y = yaw;
+        return add(tg, V(x, y, zEye + z0));
+      };
+      const quad = nvgType === 'quad', mono = nvgType === 'mono';
+      const eyeY = (eL.y + eR.y) / 2, podZ = zEye + L * 0.34, barY = eyeY + tr * 1.72;
+      const pods = [];
+      for (const [e, sx] of mono ? [[eR, 1]] : [[eL, -1], [eR, 1]]) {
+        const px = quad ? e.x + sx * tr * 0.75 : e.x;
+        const hinge = V(px, barY - tr * 0.3, podZ);
+        const pg = new THREE.Group();
+        put(pg, hinge);
+        const add = into(pg, hinge);
+        if (quad) {
+          tube(add, e.x, e.y, tr * 0.95, { ocular: false });
+          tube(add, e.x + sx * tr * 1.25, e.y, tr * 0.95, { yaw: sx * 0.6, len: L * 0.95, z0: L * 0.04, ocular: false }); // tabung luar menyerong
+          add(addOutline(rbox(tr * 3.9, tr * 2.35, L * 0.5, black, 0.45), 0.008), V(px, e.y, zEye + L * 0.3)); // rumah pod
+          add(rbox(tr * 2.4, tr * 0.2, L * 0.3, dark, 0.3), V(px, e.y + tr * 1.2, zEye + L * 0.3));
+          // Okuler oval gabungan: bingkai karet, kaca, dua layar fosfor
+          add(addOutline(rbox(tr * 3.3, tr * 1.95, tr * 0.5, rubber, 0.5), 0.006), V(px - sx * tr * 0.1, e.y, zEye - tr * 0.05));
+          add(rbox(tr * 2.8, tr * 1.45, 0.008, basic(0x232a44), 0.5), V(px - sx * tr * 0.1, e.y, zEye - tr * 0.305));
+          for (const dx of [-0.66, 0.66]) {
+            const glow = new THREE.Mesh(new THREE.CircleGeometry(tr * 0.52, 16), basic(0x74f7a4));
+            glow.rotation.y = Math.PI;
+            add(glow, V(px - sx * tr * 0.1 + dx * tr, e.y, zEye - tr * 0.315));
+          }
+        } else {
+          tube(add, e.x, e.y, tr);
+          add(addOutline(rbox(tr * 1.7, tr * 1.0, L * 0.46, black, 0.4), 0.008), V(e.x, e.y + tr * 0.72, podZ)); // rumah pod
+        }
+        add(rbox(tr * 0.9, tr * 0.6, L * 0.32, black, 0.3), V(px, barY - tr * 0.42, podZ)); // leher engsel
+        add(discZ(tr * 0.17, 0.012, steel, 8), V(px, barY - tr * 0.44, podZ + L * 0.16 + 0.004)); // baut engsel
+        pods.push({ pg, sx, x: px });
+      }
+      // Palang bridge: bilah lebar pipih, rel bawah dengan kenop pengatur jarak mata di kedua ujung, tiang kecil di ujung
+      const xa = Math.min(0, ...pods.map((p) => p.x)), xb = Math.max(0, ...pods.map((p) => p.x)), ext = tr * (quad ? 1.5 : 0.9);
+      const barC = (xa + xb) / 2, barW = xb - xa + ext * 2;
+      put(addOutline(rbox(barW, tr * 0.55, L * 0.46, black, 0.3), 0.008), V(barC, barY, podZ));
+      const rail = new THREE.Mesh(new THREE.CylinderGeometry(tr * 0.11, tr * 0.11, barW + tr * 0.4, 8), steel);
+      rail.rotation.z = Math.PI / 2;
+      put(rail, V(barC, barY - tr * 0.36, podZ + L * 0.2));
+      for (const sx of [-1, 1]) {
+        const knob = new THREE.Mesh(new THREE.CylinderGeometry(tr * 0.3, tr * 0.3, tr * 0.42, 10), knurl);
+        knob.rotation.z = Math.PI / 2;
+        put(knob, V(barC + sx * (barW / 2 + tr * 0.22), barY - tr * 0.36, podZ + L * 0.2));
+        put(rbox(tr * 0.3, tr * 0.5, tr * 0.6, black, 0.3), V(barC + sx * (barW / 2 - tr * 0.4), barY + tr * 0.45, podZ - L * 0.08));
+      }
+      // Blok tengah: pelat dovetail baja + tuas pelepas, lampu indikator, konektor kabel baterai
+      const mountP = V(0, barY + tr * 0.42, podZ);
+      put(addOutline(rbox(tr * 2.3, tr * 0.5, L * 0.5, dark, 0.3), 0.007), mountP);
+      put(rbox(tr * 1.4, tr * 0.2, L * 0.42, steel, 0.2), mountP.clone().add(V(0, tr * 0.3, 0)));
+      put(rbox(tr * 1.0, tr * 0.14, tr * 0.34, steel, 0.3), mountP.clone().add(V(tr * 1.5, tr * 0.2, L * 0.12)));
+      put(new THREE.Mesh(new THREE.CircleGeometry(tr * 0.11, 8), basic(0x9dff6a)), V(-tr * 0.8, barY, podZ + L * 0.23 + 0.004));
+      if (mono) { // monokular: tutup baterai di sisi rumah pod
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(tr * 0.36, tr * 0.36, tr * 0.5, 10), knurl);
+        cap.rotation.z = Math.PI / 2;
+        into(pods[0].pg, V(pods[0].x, barY - tr * 0.3, podZ))(cap, V(eR.x + tr * 1.0, eR.y + tr * 0.72, podZ));
+      } else {
+        const port = new THREE.Mesh(new THREE.CylinderGeometry(tr * 0.2, tr * 0.2, tr * 0.5, 8), steel);
+        port.rotation.x = Math.PI / 2;
+        put(port, mountP.clone().add(V(tr * 0.6, 0, -L * 0.25 - tr * 0.2)));
+      }
+      // Lengan mount: dua batang sejajar dari engsel ke penjepit dovetail (memendek saat NAIK) + tuas pelepas
+      const armTop = V(0, -0.01, 0.02);
+      const armBot = mountP.clone().sub(H).add(V(0, tr * 0.42, 0));
+      const armLen = Math.max(0.05, armTop.distanceTo(armBot));
+      const armDir = armTop.clone().sub(armBot).normalize();
+      const arm = new THREE.Group();
+      arm.position.copy(armTop);
+      arm.quaternion.setFromUnitVectors(V(0, 1, 0), armDir);
+      for (const dx of [-1, 1]) {
+        const rod = rbox(0.04 * D, armLen, 0.05 * D, black, 0.3);
+        rod.position.set(dx * 0.05 * D, -armLen / 2, 0);
+        arm.add(rod);
+      }
       pivot.add(arm);
-      const lever = rbox(0.05 * D, 0.1 * D, 0.03 * D, black, 0.3);
-      lever.position.set(0.1 * D, -0.03 * D, 0.03 * D);
+      const clamp = rbox(0.18 * D, 0.08 * D, 0.14 * D, black, 0.3);
+      clamp.position.copy(armBot);
+      car.add(addOutline(clamp, 0.006));
+      const lever = rbox(0.05 * D, 0.1 * D, 0.03 * D, steel, 0.3);
+      lever.position.set(0.12 * D, -0.03 * D, 0.03 * D);
       pivot.add(lever);
-      // Posisi naik: putar ke atas pada engsel sampai tabung menghadap ke atas, rapat di depan helm
-      const down = !!A.nvg?.down;
-      nvgRig = { pivot, upAng: -1.7, k: down ? 1 : 0, target: down ? 1 : 0 };
-      pivot.rotation.x = down ? 0 : nvgRig.upAng;
+      // Posisi NAIK: berputar ke atas (lensa menghadap atas, sedikit condong ke depan supaya terlihat), kereta ditarik
+      // merapat ke engsel. LIPAT: pod berputar ke samping pada engsel palang (hanya saat naik; membuka dulu sebelum turun).
+      const down = !!A.nvg?.down, canFold = !mono, fold0 = canFold && A.nvg?.fold !== false ? 1 : 0;
+      const upAng = Number(params.get('nvgup')) || -1.4, foldAng = Number(params.get('nvgfoldang')) || 1.55, foldGap = quad ? 0.8 : 0.3;
+      nvgRig = { k: down ? 1 : 0, target: down ? 1 : 0, f: fold0, foldT: fold0, canFold, apply(k, f = this.f) { // k: 0 = naik, 1 = turun; f: 1 = lipat
+        const F = f * smooth(THREE.MathUtils.clamp(1 - k * 1.6, 0, 1));
+        const ret = THREE.MathUtils.clamp(1 - (tr * (0.7 + foldGap * F)) / armLen, 0, 0.96);
+        pivot.rotation.x = upAng * (1 - k);
+        car.position.copy(armDir).multiplyScalar(armLen * ret * (1 - k));
+        car.position.z += L * 0.28 * (1 - k); // geser sepanjang tabung: unit naik sedikit, tidak menutupi mata
+        arm.scale.y = 1 - ret * (1 - k);
+        for (const p of pods) p.pg.rotation.z = p.sx * foldAng * F;
+      } };
+      nvgRig.apply(nvgRig.k);
     }
-    // Pouch pemberat di belakang + baterai NVG di atasnya, kabel melintas di atas helm ke mount
-    stick(rbox(0.36 * S, 0.24 * S, 0.11 * S, od, 0.3), Math.PI, 0.3, 0.06 * S);
-    stick(rbox(0.22 * D, 0.12 * D, 0.08 * D, black, 0.35), Math.PI, 0.55, 0.045 * D);
+    // Pouch pemberat di belakang (penutup + dua tali). Binokular / 4 tabung: kotak baterai di atasnya,
+    // kabel melintas di atas helm ke mount, dijepit di kubah.
     {
-      const pts = [];
-      for (let i = 0; i <= 14; i++) { const t = i / 14; pts.push(onShell(t < 0.5 ? Math.PI : 0.0001, t < 0.5 ? 0.55 + t * 0.9 : 1 - (t - 0.5) * 1.7, 0.035).p); }
-      g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 40, 0.011, 6), black));
+      const cw = addOutline(stick(rbox(0.36 * S, 0.24 * S, 0.11 * S, od, 0.3), Math.PI, 0.3, 0.06 * S), 0.008);
+      const flap = rbox(0.37 * S, 0.09 * S, 0.02, od, 0.3);
+      flap.position.set(0, 0.085 * S, 0.055 * S);
+      cw.add(flap);
+      for (const dx of [-0.1, 0.1]) {
+        const st = new THREE.Mesh(new THREE.BoxGeometry(0.035 * S, 0.25 * S, 0.008), ACC_MAT.strap());
+        st.position.set(dx * S, 0, 0.058 * S);
+        cw.add(st);
+      }
     }
-    // Tali bungee menyilang di atas kubah
-    for (const sx of [-1, 1]) {
+    if (nvgType === 'bino' || nvgType === 'quad') {
+      const pack = stick(rbox(0.24 * D, 0.13 * D, 0.09 * D, black, 0.35), Math.PI, 0.56, 0.045 * D);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.04 * D, 0.04 * D, 0.04 * D, 10), knurl);
+      cap.rotation.z = Math.PI / 2;
+      cap.position.x = 0.13 * D;
+      pack.add(cap);
       const pts = [];
-      for (let i = 0; i <= 16; i++) { const t = i / 16; pts.push(onShell(sx * (0.5 + t * 2.1), 0.35 + Math.sin(t * Math.PI) * 0.5, 0.02).p); }
-      g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 48, 0.012 * S, 6), ACC_MAT.strap()));
+      for (let i = 0; i <= 14; i++) { const t = i / 14; pts.push(onShell(t < 0.5 ? Math.PI : 0.0001, t < 0.5 ? 0.58 + t * 0.84 : 1 - (t - 0.5) * 1.66, 0.03).p); }
+      g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 40, 0.012, 6), black));
+      stick(rbox(0.06 * S, 0.035 * S, 0.03, dark, 0.3), 0, 0.46, 0.03);
+      stick(rbox(0.06 * S, 0.035 * S, 0.03, dark, 0.3), Math.PI, 0.8, 0.03);
     }
     // Patch IR (kotak gelap mengilap) di atas-belakang + name tape di belakang
     stick(rbox(0.1 * S, 0.1 * S, 0.012, basic(0x3a3f46), 0.3), Math.PI * 0.9, 0.82, 0.004);
     stick(rbox(0.3 * S, 0.07 * S, 0.012, ACC_MAT.tanDark(), 0.3), Math.PI, 0.16, 0.006);
     if (state.settings?.patchText) stick(textPlane(state.settings.patchText.toUpperCase(), 0.28 * S, 0.06 * S, '#f1ead8'), Math.PI, 0.16, 0.014);
-    // Sekrup shroud
-    for (const [u, v] of [[-0.09, 0.08], [0.09, 0.08], [0, 0.2]]) stick(new THREE.Mesh(new THREE.SphereGeometry(0.014 * S, 8, 6), ACC_MAT.tanDark()), u, v, 0.03);
-    // Headset komunikasi: cup di bawah potongan samping (di posisi telinga manusia), mic boom kanan
-    for (const sx of [-1, 1]) {
-      const u = sx * Math.PI / 2, base = onShell(u, vMin(u), 0).p;
-      const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.16 * S, 0.16 * S, 0.11 * S, 24), od);
-      cup.rotation.z = Math.PI / 2;
-      cup.position.set(base.x + sx * 0.02, base.y - 0.13 * S, base.z * 0.5);
+    // Headset komunikasi: earcup kotak membulat di posisi telinga manusia (di bawah potongan high-cut), bantalan gel,
+    // mikrofon ambient depan-belakang, adaptor kawat ke rail, mic boom berbusa di kanan.
+    for (const sx of HS.headset ? [-1, 1] : []) {
+      const base = onShell(sx * Math.PI / 2, -0.02, 0).p;
+      const earC = A.helm.cups?.[sx < 0 ? 0 : 1]; // manusia: earcup tepat menutup telinga
+      const cupP = earC ? earC.clone().sub(c).add(new THREE.Vector3(sx * 0.05 * S, 0.03 * S, 0)) : new THREE.Vector3(base.x + sx * 0.02, base.y - 0.13 * S, base.z * 0.5);
+      const cup = rbox(0.12 * S, 0.34 * S, 0.27 * S, od, 0.42);
+      cup.position.copy(cupP);
       g.add(addOutline(cup, 0.01));
-      // tali dagu: dari depan cup menyerong ke bawah
-      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.32 * S, 0.06 * S), ACC_MAT.strap());
-      strap.position.set(cup.position.x - sx * 0.03, cup.position.y - 0.22 * S, cup.position.z + 0.12 * S);
-      strap.rotation.set(-0.25, 0, sx * 0.2);
-      g.add(strap);
-      // adaptor rail -> cup headset (lengan hitam pendek)
-      const arm = rbox(0.05 * S, 0.16 * S, 0.05 * S, black, 0.3);
-      arm.position.set(cup.position.x, cup.position.y + 0.12 * S, cup.position.z - 0.03);
-      g.add(arm);
-      // gesper di ujung tali dagu
-      const buckle = rbox(0.06 * S, 0.05 * S, 0.035, black, 0.3);
-      buckle.position.set(strap.position.x + sx * -0.02, strap.position.y - 0.16 * S, strap.position.z + 0.05 * S);
-      g.add(buckle);
+      const pad = rbox(0.05 * S, 0.3 * S, 0.23 * S, dark, 0.45);
+      pad.position.copy(cupP).add(new THREE.Vector3(-sx * 0.07 * S, 0, 0));
+      g.add(pad);
+      for (const dz of [-0.07, 0.07]) {
+        const amb = new THREE.Mesh(new THREE.CylinderGeometry(0.035 * S, 0.035 * S, 0.03 * S, 10), black);
+        amb.rotation.z = Math.PI / 2;
+        amb.position.copy(cupP).add(new THREE.Vector3(sx * 0.065 * S, 0.06 * S, dz * S));
+        g.add(amb);
+      }
+      const ru = sx * 1.5, rp = onShell(ru, railV(ru), 0.03 * S).p;
+      for (const dz of [-0.06, 0.06]) {
+        const a = rp.clone().add(new THREE.Vector3(0, 0, dz * S)), b = cupP.clone().add(new THREE.Vector3(sx * 0.03 * S, 0.14 * S, dz * S));
+        const mid = a.clone().lerp(b, 0.5).add(new THREE.Vector3(sx * 0.04 * S, 0, 0));
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3([a, mid, b]), 10, 0.011 * S, 6), black));
+      }
       if (sx > 0) {
-        const p0 = cup.position.clone().add(new THREE.Vector3(0.04, -0.03, 0.06 * S));
-        const pts = [p0, p0.clone().add(new THREE.Vector3(0.0, -0.12 * S, 0.22 * S)), p0.clone().add(new THREE.Vector3(-0.22 * S, -0.2 * S, 0.42 * S))];
-        g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 16, 0.017, 6), black));
-        const mic = new THREE.Mesh(new THREE.SphereGeometry(0.042 * S, 12, 10), black);
+        const p0 = cupP.clone().add(new THREE.Vector3(0.04, -0.06 * S, 0.1 * S));
+        const pts = [p0, p0.clone().add(new THREE.Vector3(0.0, -0.1 * S, 0.2 * S)), p0.clone().add(new THREE.Vector3(-0.22 * S, -0.17 * S, 0.4 * S))];
+        g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 16, 0.015, 6), black));
+        const mic = new THREE.Mesh(new THREE.SphereGeometry(0.045 * S, 12, 10), rubber);
+        mic.scale.set(1.3, 0.85, 1);
         mic.position.copy(pts[2]);
         g.add(mic);
+      }
+    }
+    // Tali dagu: menempel di permukaan wajah, dari bawah tempurung turun lewat pipi ke mangkuk dagu, dengan gesper
+    // di kedua sisi dan tali belakang menuju tengkuk (harness). Kadal (helm kubah di atas mata) tidak memakainya.
+    if (!A.helm.smooth && A.wrap) {
+      const F = headField(A.wrap.c, A.wrap.heads), d = A.wrap.c.clone().sub(c), strapMat = ACC_MAT.strap();
+      const fp = (u, s, off) => ({ p: F.at(u, Math.min(s, -0.001), off).add(d), n: new THREE.Vector3(Math.sin(u), 0, Math.cos(u)) });
+      const rimS = (u) => onShell(u, vMin(u), 0).p.y - d.y; // tinggi tepi helm relatif khatulistiwa wajah
+      const uS = 1.2, sTop = Math.min(-0.01, rimS(uS) + 0.08), sChin = Math.max(faceFloor(F, A.eyeMid.y - A.wrap.c.y) - 0.03, A.wrap.chinY - A.wrap.c.y - 0.14);
+      const sAt = (t) => sTop + (sChin - sTop) * Math.pow(Math.sin(Math.PI * t), 0.8);
+      const path = (t, off = 0.05) => fp(-uS + 2 * uS * t, sAt(t), off);
+      const pts = [];
+      for (let i = 0; i <= 36; i++) pts.push(path(i / 36));
+      g.add(addOutline(ribbon(pts, 0.05 * S, 0.016, strapMat), 0.006));
+      const cupPts = [];
+      for (let i = 0; i <= 8; i++) cupPts.push(path(0.4 + i * 0.025, 0.06));
+      g.add(addOutline(ribbon(cupPts, 0.11 * S, 0.02, ACC_MAT.tanDark()), 0.006));
+      for (const t of [0.22, 0.78]) {
+        const q = path(t, 0.07), buckle = rbox(0.075 * S, 0.065 * S, 0.03, black, 0.3);
+        buckle.position.copy(q.p);
+        buckle.quaternion.setFromUnitVectors(Z, q.n);
+        g.add(buckle);
+        const uJ = -uS + 2 * uS * t, uB = Math.sign(uJ) * 2.35, sB = Math.min(-0.01, rimS(uB) + 0.06), rear = [];
+        for (let i = 0; i <= 12; i++) { const k = i / 12; rear.push(fp(uJ + (uB - uJ) * k, sAt(t) + (sB - sAt(t)) * k, 0.05)); }
+        g.add(ribbon(rear, 0.045 * S, 0.014, strapMat));
       }
     }
     g.position.copy(c);
@@ -1393,6 +1768,325 @@ const ACCESSORIES = {
     g.position.copy(c);
   },
 };
+// ---------- Masker (balaclava, half mask, buff) ----------
+// Slot terpisah dari aksesori kepala, jadi bisa dipadukan dengan helm / kacamata / headphone. Kain dibentuk dari
+// permukaan kepala karakter (headField) lalu ditempel ke tulang kepala. Saat bermasker: hidung, kumis, gigi, rona
+// pipi & mulut disembunyikan (tertutup kain); balaclava juga menutup rambut & telinga manusia.
+/** Batas bawah wajah: tinggi (relatif khatulistiwa) tempat kepala mulai melengkung masuk ke bawah dagu (kepala bulat
+ *  manusia). Kain silindris tidak boleh turun lebih rendah dari ini. Badan gumpal (hamster dkk.) tidak punya batas. */
+function faceFloor(F, e) {
+  const r0 = F.at(0, e).z;
+  for (let s = e; s > -1.0; s -= 0.02) if (F.at(0, s).z < r0 * 0.72) return s + 0.02;
+  return -1.0;
+}
+function maskFrame(A) {
+  const W = A.wrap, R = A.eyeRad;
+  const eyeDist = Math.hypot(A.eyeR.x, A.eyeR.z - W.c.z) || 0.5, F = headField(W.c, W.heads), e = A.eyeMid.y - W.c.y;
+  return {
+    F, R, e, // e: tinggi mata relatif khatulistiwa (negatif)
+    chin: Math.max(-0.95, W.chinY - W.c.y), // garis mulut
+    floor: faceFloor(F, e),
+    uEdge: Math.atan2(Math.abs(A.eyeR.x), Math.max(0.05, A.eyeR.z - W.c.z)) + (R * 1.7) / eyeDist, // sudut tepi luar bukaan mata
+    holes: (A.helm.ears || []).map((x) => { const d = x.c.clone().sub(W.c); return { dir: d.clone().normalize(), ang: Math.atan2(x.r * 1.15, d.length()) }; }),
+  };
+}
+const MASKS = {
+  none: null,
+  // Balaclava: tudung penuh dengan satu bukaan mata berbentuk almond, kelim di bukaan & leher
+  balaclava(A, g) {
+    const { F, R, e, chin, floor, uEdge, holes } = maskFrame(A);
+    const NU = 72, du = (Math.PI * 2) / NU, nE = Math.max(2, Math.round(uEdge / du)), uE = nE * du;
+    const f = (u) => (Math.abs(u) < uE - 1e-6 ? Math.cbrt(1 - Math.pow(Math.abs(u) / uE, 3)) : 0);
+    const sLo = (u) => e - R * 1.15 * f(u), sHi = (u) => Math.min(-0.012, e + R * 1.2 * f(u));
+    const sB = Math.max(floor - 0.1, chin - 0.16), mat = ACC_MAT.tanDark(), hem = toon(mat.color.clone().multiplyScalar(0.78));
+    const NL = 18, NC = 4, ND = 10;
+    const lower = headCloth(F, { nu: NU, off: 0.05, mat, holes, rows: (u) => Array.from({ length: NL + 1 }, (_, j) => sB + (sLo(u) - sB) * (j / NL)) });
+    const upper = headCloth(F, { nu: NU, off: 0.05, mat: ACC_MAT.tanDark(), holes, pole: true,
+      rows: (u) => [...Array.from({ length: NC }, (_, k) => sHi(u) * (1 - k / NC)), ...Array.from({ length: ND + 1 }, (_, k) => (k / ND) * Math.PI / 2)] });
+    g.add(addOutline(lower, 0.01), addOutline(upper, 0.01));
+    const gl = lower.userData.grid, gu = upper.userData.grid, iC = NU / 2, loop = [], neck = [];
+    // Sambungan dua potong kain di luar bukaan mata: samakan normal supaya tidak terlihat garis lipatan
+    const nLo = lower.geometry.attributes.normal, nUp = upper.geometry.attributes.normal, na = new THREE.Vector3(), nb = new THREE.Vector3();
+    for (let i = 0; i <= NU; i++) {
+      if (Math.abs(i - iC) < nE) continue;
+      const a = gl.at(i, NL), b = gu.at(i, 0);
+      na.fromBufferAttribute(nLo, a).add(nb.fromBufferAttribute(nUp, b)).normalize();
+      nLo.setXYZ(a, na.x, na.y, na.z); nUp.setXYZ(b, na.x, na.y, na.z);
+    }
+    for (let i = iC - nE; i <= iC + nE; i++) loop.push(gl.verts[gl.at(i, NL)]);
+    for (let i = iC + nE - 1; i > iC - nE; i--) loop.push(gu.verts[gu.at(i, 0)]);
+    g.add(clothEdge(loop, 0.016, hem, true));
+    for (let i = 0; i < NU; i++) neck.push(gl.verts[gl.at(i, 0)]);
+    g.add(clothEdge(neck, 0.02, hem, true));
+  },
+  // Half mask: cangkang menutup hidung-mulut, pod katup napas di tengah, dua filter bulat, tali ke belakang kepala
+  half(A, g) {
+    const { F, R, e, chin, floor } = maskFrame(A);
+    const top0 = e - R * 1.1, bot0 = Math.min(top0 - 0.12, Math.max(floor - 0.08, chin - 0.11)), mid = (top0 + bot0) / 2, Hm = top0 - bot0, uM = 1.25;
+    const taper = (u) => 1 - 0.6 * smooth(THREE.MathUtils.clamp((Math.abs(u) - 0.55) / (uM - 0.55), 0, 1)); // menyempit ke arah telinga
+    const black = ACC_MAT.black(), od = ACC_MAT.od(), Z = new THREE.Vector3(0, 0, 1), NU = 28, NR = 14, OFF = 0.04;
+    const shell = headCloth(F, { u0: -uM, u1: uM, nu: NU, off: OFF, mat: ACC_MAT.tanDark(), uvScale: [1, 1],
+      rows: (u) => Array.from({ length: NR + 1 }, (_, j) => mid + (j / NR - 0.5) * Hm * taper(u)) });
+    g.add(addOutline(shell, 0.01));
+    const G = shell.userData.grid, per = [];
+    for (let i = 0; i <= NU; i++) per.push(G.verts[G.at(i, NR)]);
+    for (let j = NR - 1; j >= 0; j--) per.push(G.verts[G.at(NU, j)]);
+    for (let i = NU - 1; i >= 0; i--) per.push(G.verts[G.at(i, 0)]);
+    for (let j = 1; j < NR; j++) per.push(G.verts[G.at(0, j)]);
+    g.add(clothEdge(per, 0.013, black, true));
+    const stickF = (obj, u, s, out) => {
+      obj.position.copy(F.at(u, s, OFF + out));
+      obj.quaternion.setFromUnitVectors(Z, new THREE.Vector3(Math.sin(u), 0, Math.cos(u)));
+      g.add(obj);
+      return obj;
+    };
+    const pw = Math.min(0.3, Hm * 0.95), ph = Hm * 0.5;
+    const pod = addOutline(stickF(rbox(pw, ph, 0.09, black, 0.35), 0, mid - Hm * 0.08, 0.035), 0.008);
+    for (const dy of [-1, 0, 1]) {
+      const slit = new THREE.Mesh(new THREE.BoxGeometry(pw * 0.6, ph * 0.1, 0.01), basic(0x5a5d65));
+      slit.position.set(0, dy * ph * 0.25, 0.046);
+      pod.add(slit);
+    }
+    for (const sx of [-1, 1]) {
+      const fr = Math.min(0.11, Hm * 0.3);
+      const filter = addOutline(stickF(discZ(fr, 0.07, od, 20), sx * 0.62, mid - Hm * 0.05, 0.03), 0.008);
+      const cap = discZ(fr * 0.55, 0.02, black, 16);
+      cap.position.z = 0.04;
+      const groove = new THREE.Mesh(new THREE.TorusGeometry(fr * 0.8, 0.008, 6, 20), black);
+      groove.position.z = 0.036;
+      filter.add(cap, groove);
+      const pts = []; // tali elastis melingkar ke belakang kepala
+      for (let i = 0; i <= 20; i++) { const u = sx * (uM - 0.06 + (Math.PI - uM + 0.06) * (i / 20)); pts.push({ p: F.at(u, mid + 0.03 * (i / 20), 0.034), n: new THREE.Vector3(Math.sin(u), 0, Math.cos(u)) }); }
+      g.add(ribbon(pts, 0.05, 0.012, black));
+    }
+  },
+  // Buff / neck gaiter kamuflase ditarik menutup hidung: tinggi di depan, turun ke tengkuk
+  gaiter(A, g) {
+    const { F, R, e, chin, floor } = maskFrame(A);
+    const front = e - R * 1.12, back = Math.min(front - 0.02, chin + 0.1), sB = Math.max(floor - 0.08, chin - 0.2), NU = 72, NR = 14;
+    const sT = (u) => back + (front - back) * Math.pow((1 + Math.cos(u)) / 2, 0.7);
+    const cloth = headCloth(F, { nu: NU, off: 0.034, mat: camoMat(0), uvScale: [5, 0.7], rows: (u) => Array.from({ length: NR + 1 }, (_, j) => sB + (sT(u) - sB) * (j / NR)) });
+    g.add(addOutline(cloth, 0.01));
+    const G = cloth.userData.grid, hem = ACC_MAT.tanDark();
+    for (const [j, r] of [[NR, 0.015], [0, 0.018], [10, 0.006], [7, 0.006]]) { // kelim atas-bawah + dua lipatan kain
+      const row = [];
+      for (let i = 0; i < NU; i++) row.push(G.verts[G.at(i, j)]);
+      g.add(clothEdge(row, r, hem, true));
+    }
+  },
+};
+function disposeGear(group) {
+  group.removeFromParent();
+  const shared = new Set(outlineCache.values()); // garis tepi dipakai bersama, jangan dilepas
+  group.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); if (!shared.has(o.material)) o.material.dispose(); } });
+}
+/** Bagian wajah yang tertutup masker disembunyikan (mulut diurus di loop lewat faceCovered). */
+function applyFaceCover() {
+  faceCovered = maskId !== 'none';
+  const hood = maskId === 'balaclava';
+  model?.traverse((o) => {
+    if (/^(Nose|Whisker_|Tooth_|Cheek_)/.test(o.name)) o.visible = !faceCovered;
+    else if (/^(HumanEar|Tuft_)/.test(o.name)) o.visible = !hood;
+  });
+  refreshHair();
+}
+function setMask(id) {
+  maskId = MASKS[id] ? id : 'none';
+  if (maskGroup) { disposeGear(maskGroup); maskGroup = null; }
+  applyFaceCover();
+  const build = MASKS[maskId];
+  if (!build || !accAnchor) return;
+  const live = atRestPose(() => measureAccAnchor(model, accAnchor.headBone)); // ukur di pose diam
+  if (!live?.wrap) return;
+  const inner = new THREE.Group(); // dibangun relatif pusat wajah (wrap.c), koordinat dunia saat pengukuran
+  atRestPose(() => build(live, inner)); // pose diam: mesh kepala yang tidak ber-rig dibaca di posisi ukurnya
+  inner.position.copy(live.wrap.c);
+  inner.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+  maskGroup = new THREE.Group();
+  maskGroup.matrixAutoUpdate = false;
+  maskGroup.matrix.copy(live.toBone);
+  maskGroup.add(inner);
+  accAnchor.headBone.add(maskGroup);
+}
+// ---------- Goggles balistik (slot "mata", bisa dipadukan dengan helm & masker) ----------
+// Lensa melengkung mengikuti wajah (headField), digeser keluar sampai melewati bola mata; bingkai tebal di keliling
+// lensa, lekuk hidung di tengah bawah, tali elastis melingkar ke belakang kepala.
+let eyeGroup = null, eyewearId = 'none';
+function buildGoggles(A, g, tint, opacity) {
+  const { F, R, e, uEdge } = maskFrame(A), W = A.wrap;
+  if (A.helm?.smooth) { // mata menonjol di atas kepala (kadal): dua cup bulat per mata + jembatan + tali
+    const black = ACC_MAT.black(), ds = [A.eyeL, A.eyeR].map((eye) => eye.clone().sub(W.c)), cs = [];
+    for (const d of ds) {
+      const sx = Math.sign(d.x) || 1, cup = new THREE.Group();
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(R * 1.02, R * 0.16, 8, 24), black);
+      cup.add(addOutline(rim, 0.008));
+      const lens = new THREE.Mesh(new THREE.CircleGeometry(R * 1.0, 24), basic(tint, { transparent: true, opacity, depthWrite: false }));
+      lens.renderOrder = 30;
+      cup.add(lens);
+      const shine = rbox(R * 0.7, R * 0.07, 0.004, basic(0xffffff, { transparent: true, opacity: 0.55 }), 0.4);
+      shine.position.set(-R * 0.1, R * 0.55, 0.004);
+      cup.add(shine);
+      cup.position.copy(d).add(new THREE.Vector3(sx * R * 0.12, 0, R * 0.92));
+      cup.rotation.y = sx * 0.18;
+      g.add(cup);
+      cs.push(cup.position);
+    }
+    const bridge = rbox(Math.max(0.03, Math.abs(cs[1].x - cs[0].x) - R * 1.9), R * 0.22, R * 0.2, black, 0.4);
+    bridge.position.copy(cs[0]).add(cs[1]).multiplyScalar(0.5);
+    g.add(bridge);
+    for (const [i, d] of ds.entries()) { // tali dari sisi luar cup ke belakang kepala
+      const sx = Math.sign(d.x) || 1, a0 = cs[i].clone().add(new THREE.Vector3(sx * R * 1.05, 0, 0));
+      const back = new THREE.Vector3(0, d.y - R * 0.3, d.z - R * 2.6), mid = new THREE.Vector3(sx * (Math.abs(d.x) + R * 0.55), d.y - R * 0.15, d.z - R * 1.4);
+      g.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3([a0, mid, back]), 16, R * 0.11, 6), ACC_MAT.strap()));
+    }
+    return;
+  }
+  let off = 0.06;
+  for (const eye of [A.eyeL, A.eyeR]) { // lensa harus berada di depan bola mata
+    const d = eye.clone().sub(W.c), face = F.at(Math.atan2(d.x, d.z), Math.min(-0.01, d.y));
+    off = Math.max(off, Math.hypot(d.x, d.z) + R * 0.8 + 0.03 - Math.hypot(face.x, face.z));
+  }
+  const uG = uEdge + 0.1, NU = 24, NR = 6;
+  const taper = (u) => 1 - 0.3 * smooth(Math.min(1, Math.abs(u) / uG));
+  const top = (u) => Math.min(-0.012, e + R * 1.3 * taper(u));
+  const bot = (u) => e - R * 1.3 * taper(u) + R * 0.5 * Math.exp(-((u / 0.13) ** 2)); // lekuk hidung
+  const lens = headCloth(F, { u0: -uG, u1: uG, nu: NU, off, uvScale: [1, 1], mat: basic(tint, { transparent: true, opacity, depthWrite: false }),
+    rows: (u) => Array.from({ length: NR + 1 }, (_, j) => bot(u) + (top(u) - bot(u)) * (j / NR)) });
+  lens.renderOrder = 30;
+  g.add(lens);
+  const G = lens.userData.grid, per = [], black = ACC_MAT.black();
+  for (let i = 0; i <= NU; i++) per.push(G.verts[G.at(i, NR)]);
+  for (let j = NR - 1; j >= 0; j--) per.push(G.verts[G.at(NU, j)]);
+  for (let i = NU - 1; i >= 0; i--) per.push(G.verts[G.at(i, 0)]);
+  for (let j = 1; j < NR; j++) per.push(G.verts[G.at(0, j)]);
+  g.add(addOutline(clothEdge(per, 0.03, black, true), 0.008));
+  const glint = []; // kilau lensa: garis terang tipis di sisi atas
+  for (let i = 3; i <= 9; i++) glint.push(G.verts[G.at(i, NR - 1)].clone().multiplyScalar(1.004));
+  g.add(clothEdge(glint, 0.008, basic(0xffffff, { transparent: true, opacity: 0.55 })));
+  const strapMat = ACC_MAT.strap(), sS = Math.min(-0.012, e);
+  for (const sx of [-1, 1]) {
+    const clip = rbox(0.05, R * 1.1, 0.05, black, 0.3); // gesper tali di ujung bingkai
+    clip.position.copy(F.at(sx * uG, sS, off * 0.8));
+    clip.rotation.y = sx * uG;
+    g.add(clip);
+  }
+  const pts = [];
+  for (let i = 0; i <= 40; i++) { const u = uG + (Math.PI * 2 - 2 * uG) * (i / 40); pts.push({ p: F.at(u, sS, 0.045 + (off - 0.045) * Math.max(0, 1 - Math.min(i, 40 - i) / 5)), n: new THREE.Vector3(Math.sin(u), 0, Math.cos(u)) }); }
+  g.add(addOutline(ribbon(pts, R * 0.9, 0.014, strapMat), 0.006));
+}
+const EYEWEAR = {
+  none: null,
+  goggles: (A, g) => buildGoggles(A, g, 0x1c2228, 0.6),      // lensa gelap
+  gogglesAmber: (A, g) => buildGoggles(A, g, 0xf2a53a, 0.4), // lensa kuning (cahaya redup)
+  gogglesClear: (A, g) => buildGoggles(A, g, 0xcfe8f5, 0.22), // lensa bening
+};
+function setEyewear(id) {
+  eyewearId = EYEWEAR[id] ? id : 'none';
+  if (eyeGroup) { disposeGear(eyeGroup); eyeGroup = null; }
+  const build = EYEWEAR[eyewearId];
+  if (!build || !accAnchor) return;
+  const live = atRestPose(() => measureAccAnchor(model, accAnchor.headBone));
+  if (!live?.wrap) return;
+  const inner = new THREE.Group();
+  atRestPose(() => build(live, inner));
+  inner.position.copy(live.wrap.c);
+  inner.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+  eyeGroup = new THREE.Group();
+  eyeGroup.matrixAutoUpdate = false;
+  eyeGroup.matrix.copy(live.toBone);
+  eyeGroup.add(inner);
+  accAnchor.headBone.add(eyeGroup);
+}
+// ---------- Sarung tangan: warna telapak/jari diganti + manset & pelindung buku jari di tiap tangan ----------
+const GLOVES = ['none', 'tactical', 'black', 'fingerless'];
+let gloveId = 'none';
+const gearColor = () => (CAMO[camoId] || CAMO.coyote).c[1]; // warna perlengkapan kain/kulit mengikuti kamuflase
+function applyGloves(id = gloveId) {
+  gloveId = GLOVES.includes(id) ? id : 'none';
+  if (!paws) return;
+  const outl = new Set(outlineCache.values());
+  for (const p of Object.values(paws)) {
+    const old = p.paw.getObjectByName('GloveKit');
+    if (old) disposeGear(old);
+    p.paw.traverse((o) => { if (o.isMesh && o.userData.bare) { o.material = o.userData.bare; delete o.userData.bare; } });
+    for (const m of p.paw.userData.gloveMats || []) m.dispose();
+    p.paw.userData.gloveMats = [];
+    if (gloveId === 'none') continue;
+    const main = toon(gloveId === 'black' ? 0x26272b : gearColor()), grip = toon(0x1d1e22);
+    p.paw.userData.gloveMats.push(main, grip);
+    p.paw.traverse((o) => {
+      if (!o.isMesh || outl.has(o.material)) return;
+      if (gloveId === 'fingerless' && /^Paw(Finger|Thumb|Toe)/.test(o.name)) return; // jari tetap terbuka
+      o.userData.bare = o.material;
+      o.material = /^PawBean/.test(o.name) ? grip : main; // bantalan telapak = lapisan grip
+    });
+    // Telapak di +y lokal, punggung tangan di -y, jari ke +z, pergelangan di -z
+    const kit = new THREE.Group();
+    kit.name = 'GloveKit';
+    const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.2, 0.11, 20, 1, true), grip.clone());
+    cuff.material.side = THREE.DoubleSide;
+    cuff.geometry.rotateX(Math.PI / 2);
+    cuff.scale.set(1, 0.74, 1);
+    cuff.position.z = -0.17;
+    kit.add(addOutline(cuff, 0.012));
+    const tab = rbox(0.11, 0.03, 0.07, toon(0x8a8d93), 0.3); // penutup velcro manset
+    tab.position.set(0.03, -0.14, -0.17);
+    kit.add(tab);
+    if (gloveId !== 'fingerless') { // pelindung buku jari
+      const guard = rbox(0.27, 0.05, 0.1, toon(0x17181b), 0.4);
+      guard.position.set(0, -0.125, 0.06);
+      kit.add(addOutline(guard, 0.008));
+    }
+    kit.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+    p.paw.add(kit);
+  }
+}
+// ---------- Sepatu bot taktis: menggantikan kaki / sepatu bawaan (Foot_L/R) ----------
+const BOOTS = ['none', 'combat', 'black'];
+let bootId = 'none', bootKits = [];
+function applyBoots(id = bootId) {
+  bootId = BOOTS.includes(id) ? id : 'none';
+  for (const k of bootKits) { disposeGear(k.kit); k.foot.visible = true; }
+  bootKits = [];
+  if (!model || bootId === 'none') return;
+  const col = bootId === 'black' ? 0x2a2b30 : gearColor();
+  for (const [sd] of SIDES) {
+    const foot = model.getObjectByName(`Foot_${sd}`);
+    if (!foot?.isMesh) continue;
+    foot.geometry.computeBoundingBox();
+    const bb = foot.geometry.boundingBox, c = bb.getCenter(new THREE.Vector3());
+    const hx = (bb.max.x - bb.min.x) / 2, hy = (bb.max.y - bb.min.y) / 2, hz = (bb.max.z - bb.min.z) / 2;
+    const kit = new THREE.Group(); // saudara objek kaki: posisi/rotasi/skala sama, kaki asli disembunyikan
+    kit.position.copy(foot.position); kit.quaternion.copy(foot.quaternion); kit.scale.copy(foot.scale);
+    const leather = toon(col), dark = toon(new THREE.Color(col).multiplyScalar(0.72)), sole = toon(0x1a1b1e), lace = toon(0x3b352c);
+    const upper = rbox(hx * 2.2, hy * 2.3, hz * 2.15, leather, 0.48); // badan sepatu
+    upper.position.set(c.x, c.y + hy * 0.12, c.z);
+    kit.add(addOutline(upper, 0.016));
+    const cap = rbox(hx * 2.24, hy * 1.7, hz * 0.8, dark, 0.48); // ujung jari diperkuat
+    cap.position.set(c.x, c.y - hy * 0.12, c.z + hz * 0.72);
+    kit.add(cap);
+    const tread = rbox(hx * 2.34, hy * 0.55, hz * 2.3, sole, 0.35); // sol bergerigi
+    tread.position.set(c.x, c.y - hy * 0.98, c.z);
+    kit.add(addOutline(tread, 0.012));
+    for (let i = -2; i <= 2; i++) { const lug = new THREE.Mesh(new THREE.BoxGeometry(hx * 2.36, hy * 0.22, hz * 0.18), sole); lug.position.set(c.x, c.y - hy * 1.2, c.z + i * hz * 0.42); kit.add(lug); }
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(hx * 0.92, hx * 1.0, hy * 2.8, 16), leather); // leher sepatu
+    shaft.position.set(c.x, c.y + hy * 1.9, c.z - hz * 0.34);
+    kit.add(addOutline(shaft, 0.014));
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(hx * 0.9, hx * 0.15, 8, 18), dark);
+    collar.rotation.x = Math.PI / 2;
+    collar.position.set(c.x, c.y + hy * 3.3, c.z - hz * 0.34);
+    kit.add(collar);
+    for (let i = 0; i < 4; i++) { // tali sepatu: tiga di punggung kaki, satu di leher
+      const l = new THREE.Mesh(new THREE.BoxGeometry(hx * 0.95, 0.014, 0.03), lace);
+      if (i < 3) l.position.set(c.x, c.y + hy * (1.24 - i * 0.07), c.z + hz * (0.02 + i * 0.2));
+      else { l.position.set(c.x, c.y + hy * 2.2, c.z - hz * 0.34 + hx * 0.95); l.rotation.x = Math.PI / 2; }
+      kit.add(l);
+    }
+    foot.parent.add(kit);
+    foot.visible = false;
+    bootKits.push({ kit, foot });
+  }
+}
 // ---------- Pakaian badan (plate carrier), ditempel ke tulang badan ----------
 let bodyAnchor = null, outfitGroup = null, outfitId = 'none';
 function measureBodyAnchor(m, bodyBone) {
@@ -1438,6 +2132,8 @@ function torsoBottom(B, x = 0.2) {
 }
 /** Warna lengan manusia saat memakai pakaian (lengan ikut warna kain). */
 const OUTFIT_SLEEVE = { hoodie: 0x8fa6c9, jacket: 0x3b4a3a, tee: 0xf2efe8 };
+const CAMO_OUTFITS = ['carrier', 'combat', 'fullkit', 'chestrig', 'softshell']; // dibangun ulang saat kamuflase / teks patch berubah
+const sleeveOf = (id) => (['combat', 'fullkit', 'chestrig'].includes(id) ? (CAMO[camoId] || CAMO.coyote).c[0] : id === 'softshell' ? (CAMO[camoId] || CAMO.coyote).c[1] : OUTFIT_SLEEVE[id]);
 function clothBase(B, color, back = true) {
   const yT = B.yTop + 0.05, yB = torsoBottom(B);
   return { yT, yB, mat: toon(color), a: back ? Math.PI : 2.2 };
@@ -1503,6 +2199,80 @@ const OUTFITS = {
     const span = Math.min(1.1, ph * aspect / Math.max(0.3, B.halfW)); // sudut yang dibutuhkan tulisan
     const print = wrapCloth(B, { a0: -span / 2, a1: span / 2, yT: (yT + yB) / 2 + ph * 0.6, yB: (yT + yB) / 2 - ph * 0.4, off: 0.036, mat: basic(0xffffff, { map: tex, transparent: true, depthWrite: false }), nx: 12, ny: 4 });
     g.add(print);
+  },
+  // Seragam lapangan kamuflase: kerah tegak, plaket kancing, dua saku dada berpenutup, name tape, kelim bawah.
+  // Lengan manusia ikut warna dasar kamuflase (sleeveOf).
+  combat(B, g) {
+    const yT = B.yTop + 0.05, yB = torsoBottom(B), h = yT - yB, dark = ACC_MAT.tanDark();
+    const shirt = wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT, yB, off: 0.032, mat: camoMat(0) });
+    const uv = shirt.geometry.attributes.uv;
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 3, uv.getY(i) * 1.5); // pola kamuflase berulang, tidak melar
+    g.add(addOutline(shirt, 0.012));
+    g.add(addOutline(wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT: yT + 0.03, yB: yT - 0.04, off: 0.05, mat: dark, ny: 2 }), 0.008)); // kerah
+    g.add(wrapCloth(B, { a0: -0.07, a1: 0.07, yT: yT - 0.04, yB, off: 0.038, mat: dark, nx: 2, ny: 10 })); // plaket
+    for (let i = 1; i <= 3; i++) { // kancing
+      const hit = B.cast(new THREE.Vector3(0, yT - h * 0.2 * i, 10), new THREE.Vector3(0, 0, -1));
+      if (!hit) continue;
+      const btn = discZ(0.018, 0.01, ACC_MAT.black(), 8);
+      btn.position.copy(hit.point).add(new THREE.Vector3(0, 0, 0.045));
+      g.add(btn);
+    }
+    for (const sx of [-1, 1]) {
+      const a = sx * 0.5, pT = yT - h * 0.22, pB = yT - h * 0.5;
+      const pocket = wrapCloth(B, { a0: a - 0.24, a1: a + 0.24, yT: pT, yB: pB, off: 0.042, mat: camoMat(0), nx: 6, ny: 4 }); // saku
+      const puv = pocket.geometry.attributes.uv;
+      for (let i = 0; i < puv.count; i++) puv.setXY(i, 0.3 + puv.getX(i) * 0.45 + sx * 0.2, 0.2 + puv.getY(i) * 0.4);
+      g.add(addOutline(pocket, 0.006));
+      g.add(wrapCloth(B, { a0: a - 0.26, a1: a + 0.26, yT: pT + 0.02, yB: pT - h * 0.09, off: 0.048, mat: dark, nx: 6, ny: 2 })); // penutup saku
+    }
+    const tape = { a0: 0.3, a1: 0.7, yT: yT - h * 0.09, yB: yT - h * 0.17, nx: 6, ny: 1 };
+    g.add(wrapCloth(B, { ...tape, off: 0.05, mat: ACC_MAT.velcro() }));
+    if (state.settings?.patchText) {
+      const { tex } = textTexture(state.settings.patchText.toUpperCase(), '#f1ead8', 72);
+      g.add(wrapCloth(B, { ...tape, off: 0.054, mat: basic(0xffffff, { map: tex, transparent: true, depthWrite: false }) }));
+    }
+    g.add(wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT: yB + 0.05, yB, off: 0.04, mat: dark, ny: 1 })); // kelim bawah
+  },
+  // Kit lengkap: seragam kamuflase + plate carrier di atasnya + sabuk taktis
+  fullkit(B, g) { OUTFITS.combat(B, g); OUTFITS.carrier(B, g); battleBelt(B, g); },
+  // Seragam + chest rig: panel dada ringan dengan empat pouch magasin, tali bahu & punggung, sabuk taktis
+  chestrig(B, g) {
+    OUTFITS.combat(B, g);
+    const yT = B.yTop + 0.05, yB = torsoBottom(B), h = yT - yB, od = ACC_MAT.od(), black = ACC_MAT.black(), strap = ACC_MAT.strap();
+    const y0 = yB + h * 0.3, y1 = yB + h * 0.6, Z = new THREE.Vector3(0, 0, 1);
+    g.add(addOutline(wrapCloth(B, { a0: -1.15, a1: 1.15, yT: y1, yB: y0, off: 0.06, mat: ACC_MAT.tanDark(), nx: 16, ny: 4 }), 0.01));
+    g.add(wrapCloth(B, { a0: 1.15, a1: Math.PI * 2 - 1.15, yT: y0 + (y1 - y0) * 0.72, yB: y0 + (y1 - y0) * 0.3, off: 0.05, mat: strap, nx: 20, ny: 1 }));
+    for (const sx of [-1, 1]) g.add(wrapCloth(B, { a0: sx * 0.55 - 0.09, a1: sx * 0.55 + 0.09, yT: yT + 0.02, yB: y1 - 0.02, off: 0.058, mat: strap, nx: 2, ny: 6 }));
+    const pw = Math.max(0.1, B.halfW * 0.34), ph = (y1 - y0) * 1.05;
+    for (const a of [-0.78, -0.26, 0.26, 0.78]) {
+      const dir = new THREE.Vector3(Math.sin(a), 0, Math.cos(a)), ym = (y0 + y1) / 2;
+      const hit = B.cast(new THREE.Vector3(0, ym, 0).addScaledVector(dir, 10), dir.clone().negate());
+      if (!hit) continue;
+      const pouch = rbox(pw, ph, 0.09, od, 0.25);
+      pouch.position.copy(hit.point).addScaledVector(dir, 0.105);
+      pouch.quaternion.setFromUnitVectors(Z, dir);
+      g.add(addOutline(pouch, 0.008));
+      const mag = rbox(pw * 0.62, ph * 0.3, 0.05, black, 0.2); // magasin mencuat
+      mag.position.set(0, ph * 0.55, 0);
+      const flap = rbox(pw * 1.04, ph * 0.2, 0.095, od, 0.3);
+      flap.position.set(0, ph * 0.3, 0.003);
+      pouch.add(mag, flap);
+    }
+    battleBelt(B, g);
+  },
+  // Jaket softshell taktis: kerah tinggi, ritsleting penuh, saku dada beritsleting, panel velcro di dada
+  softshell(B, g) {
+    const yT = B.yTop + 0.05, yB = torsoBottom(B), h = yT - yB, black = ACC_MAT.black();
+    g.add(addOutline(wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT, yB, off: 0.04, mat: ACC_MAT.tanDark() }), 0.012));
+    g.add(addOutline(wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT: yT + 0.035, yB: yT - 0.05, off: 0.058, mat: ACC_MAT.tanDark(), ny: 2 }), 0.008)); // kerah
+    g.add(wrapCloth(B, { a0: -0.03, a1: 0.03, yT: yT + 0.03, yB, off: 0.062, mat: black, nx: 1, ny: 10 })); // ritsleting
+    for (const sx of [-1, 1]) {
+      g.add(wrapCloth(B, { a0: sx * 0.42 - 0.025, a1: sx * 0.42 + 0.025, yT: yT - h * 0.2, yB: yT - h * 0.48, off: 0.046, mat: black, nx: 1, ny: 4 })); // ritsleting saku
+      g.add(wrapCloth(B, { a0: sx * 0.85 - 0.17, a1: sx * 0.85 + 0.17, yT: yT - h * 0.12, yB: yT - h * 0.3, off: 0.046, mat: ACC_MAT.velcro(), nx: 4, ny: 2 })); // velcro
+    }
+    g.add(wrapCloth(B, { a0: 0.72, a1: 0.98, yT: yT - h * 0.15, yB: yT - h * 0.21, off: 0.05, mat: basic(0xd9483b), nx: 2, ny: 1 }));
+    g.add(wrapCloth(B, { a0: 0.72, a1: 0.98, yT: yT - h * 0.21, yB: yT - h * 0.27, off: 0.05, mat: basic(0xf4f1ea), nx: 2, ny: 1 }));
+    g.add(wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT: yB + 0.06, yB, off: 0.048, mat: black, ny: 1 })); // karet bawah
   },
   // Syal rajut melingkar di leher + ujung menjuntai di depan
   scarf(B, g) {
@@ -1703,6 +2473,34 @@ const OUTFITS = {
     g.add(handle);
   },
 };
+/** Sabuk taktis di pinggang: gesper, holster pistol di kanan, pouch buang di kiri, pouch kecil di belakang. */
+function battleBelt(B, g) {
+  const yB = torsoBottom(B), y0 = yB + 0.04, y1 = yB + 0.13, black = ACC_MAT.black(), od = ACC_MAT.od(), Z = new THREE.Vector3(0, 0, 1);
+  g.add(addOutline(wrapCloth(B, { a0: -Math.PI, a1: Math.PI, yT: y1, yB: y0, off: 0.07, mat: ACC_MAT.strap(), ny: 1, nx: 32 }), 0.008));
+  const put = (obj, a, out, dy = 0) => {
+    const dir = new THREE.Vector3(Math.sin(a), 0, Math.cos(a));
+    const hit = B.cast(new THREE.Vector3(0, (y0 + y1) / 2, 0).addScaledVector(dir, 10), dir.clone().negate());
+    if (!hit) return null;
+    obj.position.copy(hit.point).addScaledVector(dir, 0.07 + out);
+    obj.position.y += dy;
+    obj.quaternion.setFromUnitVectors(Z, dir);
+    g.add(obj);
+    return obj;
+  };
+  put(rbox(0.13, 0.1, 0.03, black, 0.3), 0, 0.02); // gesper
+  const holster = put(rbox(0.11, 0.24, 0.09, black, 0.3), 1.35, 0.05, -0.07);
+  if (holster) {
+    addOutline(holster, 0.008);
+    const grip = rbox(0.07, 0.12, 0.06, toon(0x3a3d44), 0.35); // gagang pistol
+    grip.position.set(-0.02, 0.16, 0);
+    grip.rotation.z = 0.25;
+    holster.add(grip);
+  }
+  const dump = put(rbox(0.16, 0.2, 0.08, od, 0.35), -1.35, 0.045, -0.06);
+  if (dump) addOutline(dump, 0.008);
+  put(rbox(0.14, 0.12, 0.07, od, 0.3), Math.PI - 0.5, 0.04);
+  put(rbox(0.14, 0.12, 0.07, od, 0.3), Math.PI + 0.5, 0.04);
+}
 function setOutfit(id) {
   outfitId = OUTFITS[id] ? id : 'none';
   if (outfitGroup) {
@@ -1757,7 +2555,8 @@ function setAccessory(id) {
   if (accId === 'helmet') { // dibentuk dari mesh kepala -> ukur ulang di pose diam
     const live = atRestPose(() => measureAccAnchor(model, accAnchor.headBone));
     nvgBuilt = state.settings?.nvg || 'bino';
-    if (live) live.nvg = { type: nvgBuilt, down: !!state.settings?.nvgDown };
+    helmBuilt = state.settings?.helm || 'fast';
+    if (live) { live.nvg = { type: nvgBuilt, down: !!state.settings?.nvgDown, fold: state.settings?.nvgFold !== false }; live.helmStyle = helmBuilt; }
     if (live) { const inner = new THREE.Group(); atRestPose(() => build(live, inner)); return mountAcc(inner, live.toBone); }
   }
   // Bangun di koordinat dunia saat pose diam, lalu tempel ke tulang kepala (attach mempertahankan posisi dunia)
@@ -1859,11 +2658,12 @@ async function loadCharacter(id) {
   m.traverse((o) => { if (o.isMesh && o.name.startsWith('Mouth_')) mouthLines.push(o); });
   for (const l of mouthLines) prepSmile(l);
   buildRoundMouth();
-  accGroup = null; // aksesori lama ikut terlepas bersama model lama
+  accGroup = maskGroup = eyeGroup = null; // aksesori, masker & goggles lama ikut terlepas bersama model lama
+  bootKits = [];
   scene.updateMatrixWorld(true);
-  accAnchor = measureAccAnchor(m, part('head'));
+  accAnchor = atRestPose(() => measureAccAnchor(m, part('head'))); // pose diam: salinan mesh untuk pengukuran tidak ikut putaran/condong
   outfitGroup = null;
-  bodyAnchor = measureBodyAnchor(m, part('body'));
+  bodyAnchor = atRestPose(() => measureBodyAnchor(m, part('body')));
   nose = part('Nose');
   tail = part('Tail') ? boneDriver(part('Tail')) : null;
 
@@ -1877,6 +2677,10 @@ async function loadCharacter(id) {
   if (state.settings) applySkin(id, state.settings.skin);
   refreshHair();
   setAccessory(state.settings?.accessory || accId);
+  setMask(state.settings?.mask || maskId);
+  setEyewear(state.settings?.eyewear || eyewearId);
+  applyGloves(state.settings?.gloves || gloveId);
+  applyBoots(state.settings?.boots || bootId);
   setOutfit(state.settings?.outfit || outfitId);
 }
 const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3());
@@ -2629,12 +3433,12 @@ function step() {
   const open = mo > 0.06;
   const round = talkOpen && frame.round && roundMouth; // "u"/"o": mulut bulat, bukan bentuk D
   for (const mp of mouthParts) {
-    mp.visible = open && !round;
+    mp.visible = open && !round && !faceCovered;
     mp.morphTargetInfluences[0] = mo;
     mp.scale.x = mw;
   }
   if (roundMouth) {
-    roundMouth.g.visible = !!round;
+    roundMouth.g.visible = !!round && !faceCovered;
     if (round) {
       const { g, hw, top } = roundMouth, rx = frame.round.rx * hw, ry = frame.round.ry * hw;
       g.scale.set(rx, ry, 1);
@@ -2643,7 +3447,7 @@ function step() {
   }
   const span = smileSpan();
   for (const l of mouthLines) {
-    l.visible = !open;
+    l.visible = !open && !faceCovered;
     if (l.visible) bendSmile(l, frame.smile, span);
   }
   const blush = state.pat || (state.hover.region === 'head' && state.hover.k > 0.5);
@@ -2675,9 +3479,10 @@ function step() {
   }
 
   // ---- NVG helm: berputar naik/turun pada engsel ----
-  if (nvgRig && Math.abs(nvgRig.target - nvgRig.k) > 1e-3) {
+  if (nvgRig && (Math.abs(nvgRig.target - nvgRig.k) > 1e-3 || Math.abs(nvgRig.foldT - nvgRig.f) > 1e-3)) {
     nvgRig.k += (nvgRig.target - nvgRig.k) * ease(5);
-    nvgRig.pivot.rotation.x = nvgRig.upAng * (1 - smooth(THREE.MathUtils.clamp(nvgRig.k, 0, 1)));
+    nvgRig.f += (nvgRig.foldT - nvgRig.f) * ease(5);
+    nvgRig.apply(smooth(THREE.MathUtils.clamp(nvgRig.k, 0, 1)), nvgRig.f);
   }
 
   // ---- Mouse mini mengikuti kursor ----
@@ -2845,18 +3650,22 @@ async function applySettings(s) {
       paws.right.target.copy(mouseGrip());
     }
   }
-  await loadCharacter(modelIdOf(s));
-  applySkin(charId, s.skin);
   const gearKey = `${s.camo || 'coyote'}|${s.patchText || ''}`, teeKey = s.shirtText || '';
   const regear = gearKey !== state.gearKey;
   if (regear) { camoId = s.camo || 'coyote'; state.gearKey = gearKey; }
+  await loadCharacter(modelIdOf(s));
+  applySkin(charId, s.skin); // sesudah kamuflase: lengan seragam ikut warna kamuflase
   const accChanged = (s.accessory || 'none') !== accId;
   if ((s.accessory || 'none') !== accId) setAccessory(s.accessory || 'none');
-  else if (accId === 'helmet' && (s.nvg || 'bino') !== nvgBuilt && !regear) setAccessory('helmet');
-  if (nvgRig) nvgRig.target = s.nvgDown ? 1 : 0;
+  else if (accId === 'helmet' && ((s.nvg || 'bino') !== nvgBuilt || (s.helm || 'fast') !== helmBuilt) && !regear) setAccessory('helmet');
+  if (nvgRig) { nvgRig.target = s.nvgDown ? 1 : 0; nvgRig.foldT = nvgRig.canFold && s.nvgFold !== false ? 1 : 0; }
   if (regear && !accChanged && accId === 'helmet') setAccessory('helmet');
-  if ((s.outfit || 'none') !== outfitId || (regear && outfitId === 'carrier') || (teeKey !== state.teeKey && outfitId === 'tee')) setOutfit(s.outfit || 'none');
+  if ((s.outfit || 'none') !== outfitId || (regear && CAMO_OUTFITS.includes(outfitId)) || (teeKey !== state.teeKey && outfitId === 'tee')) setOutfit(s.outfit || 'none');
   state.teeKey = teeKey;
+  if ((s.mask || 'none') !== maskId || (regear && maskId !== 'none')) setMask(s.mask || 'none');
+  if ((s.eyewear || 'none') !== eyewearId || (regear && eyewearId !== 'none')) setEyewear(s.eyewear || 'none');
+  if ((s.gloves || 'none') !== gloveId || (regear && gloveId !== 'none')) applyGloves(s.gloves || 'none');
+  if ((s.boots || 'none') !== bootId || (regear && bootId !== 'none')) applyBoots(s.boots || 'none');
   refreshHair();
 }
 
@@ -2936,7 +3745,7 @@ if (!TAURI && !OBS) {
   window.addEventListener('mouseup', (e) => mouseButton(e.button === 2 ? 2 : 1, false));
   window.addEventListener('wheel', (e) => { state.wheelSpin = Math.sign(e.deltaY); });
   await applySettings({
-    character: params.get('char') || 'hamster', skin: params.get('skin'), gender: params.get('gender') || 'male', accessory: params.get('acc') || 'none', outfit: params.get('outfit') || 'none', nvg: params.get('nvg') || 'bino', nvgDown: params.get('nvgdown') === '1', brb: params.get('brb') === '1', hair: params.get('hair') || 'default', camo: params.get('camo') || 'coyote', patchText: params.get('patch') || '', shirtText: params.get('shirt') || '', opacity: 1, eyesFollow: true, floatKeys: true,
+    character: params.get('char') || 'hamster', skin: params.get('skin'), gender: params.get('gender') || 'male', accessory: params.get('acc') || 'none', outfit: params.get('outfit') || 'none', mask: params.get('mask') || 'none', eyewear: params.get('eyewear') || 'none', gloves: params.get('gloves') || 'none', boots: params.get('boots') || 'none', nvg: params.get('nvg') || 'bino', nvgFold: params.get('nvgfold') !== '0', helm: params.get('helm') || 'fast', nvgDown: params.get('nvgdown') === '1', brb: params.get('brb') === '1', hair: params.get('hair') || 'default', camo: params.get('camo') || 'coyote', patchText: params.get('patch') || '', shirtText: params.get('shirt') || '', opacity: 1, eyesFollow: true, floatKeys: true,
     keyboard: params.get('kb'), mouse: params.get('mouse'), tray: params.get('tray'), pose: params.get('mode'),
   });
   // Uji ganti karakter saat berjalan: &swap=lizard
